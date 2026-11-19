@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.5.1
+
+- **A downloaded checkpoint no longer reloads on every prompt.** After each job, Studio asked ComfyUI
+  to drop its cached outputs once RAM passed 70%. ComfyUI does that by resetting its whole node cache,
+  and that cache is what holds the loaded diffusion model, so the next job loaded the checkpoint from
+  disk again. The stock INT8 model mostly stayed under the line; a 20–40 GB downloaded checkpoint plus
+  the text encoder sits above it on its own, so every prompt paid a full reload. The trim is now skipped
+  when the next queued job uses the same models, or when nothing is queued. The idle safety net (85%)
+  now waits for 10 minutes without a job (`memory.idle_unload_after_seconds`) instead of unloading
+  right after the clip finishes.
+
 ## 2.5.0
 
 - **Checkpoints picked in the CivitAI browser now actually download.** They were listed as base models

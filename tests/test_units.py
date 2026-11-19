@@ -749,3 +749,59 @@ def test_prompt_lab_asks_openrouter_the_way_studio_does():
         {"kind": "video", "name": "v.mp4", "data": "data:video/mp4;base64,AA==", "use_soundtrack": True}]})
     assert "<Video 1> <Audio 1>: v.mp4\n  (<Audio 1>: the soundtrack inside <Video 1>)" in content[0]["text"]
     assert content[1]["text"] == "video_reference <Video 1> (v.mp4) - the next video, whole:"
+
+
+def _runner_with_memory(monkeypatch, fraction):
+    from studio import jobs, memory
+
+    class FakeComfy:
+        def __init__(self):
+            self.frees = []
+
+        def on_event(self, cb):
+            pass
+
+        async def free(self, unload_models, free_memory=True):
+            self.frees.append((unload_models, free_memory))
+
+    monkeypatch.setattr(jobs.memory, "read", lambda: memory.Memory(limit=100, used=int(fraction * 100), raw=100, limited=True))
+    return jobs.Runner(FakeComfy())
+
+
+def test_a_big_checkpoint_stays_loaded_between_prompts(workspace, monkeypatch):
+    """ComfyUI's /free with free_memory resets its node cache, which holds the loaded model:
+    trimming after every job made a 20-40 GB checkpoint reload from disk on every prompt."""
+    import asyncio
+
+    from studio import loras
+
+    monkeypatch.setattr(loras, "checkpoint_file", lambda ck, fam: f"diffusion_models/{ck}.safetensors")
+    runner = _runner_with_memory(monkeypatch, 0.80)
+    runner.resident = ("ref2v", "diffusion_models/civ1.safetensors")
+    asyncio.run(runner._after_job())  # nothing queued: your next prompt reuses it
+    runner.jobs["n"] = {"id": "n", "status": "queued", "created": 1.0, "family": "ref2v", "checkpoint": "civ1"}
+    asyncio.run(runner._after_job())  # same checkpoint queued next
+    assert runner.comfy.frees == [] and runner.resident is not None
+    runner.jobs["n"]["checkpoint"] = "stock"
+    asyncio.run(runner._after_job())  # a different model next: trimming costs nothing extra
+    assert runner.comfy.frees == [(False, True)] and runner.resident is None
+
+
+def test_idle_unload_waits_for_a_real_pause(workspace, monkeypatch):
+    import asyncio
+
+    from studio import jobs
+
+    runner = _runner_with_memory(monkeypatch, 0.90)
+    unloads = []
+
+    async def fake_unload():
+        unloads.append(1)
+
+    monkeypatch.setattr(runner, "_unload_all", fake_unload)
+    runner._last_finished = jobs._now() - 30
+    asyncio.run(runner._idle_housekeeping())
+    assert unloads == []
+    runner._last_finished = jobs._now() - 3600
+    asyncio.run(runner._idle_housekeeping())
+    assert unloads == [1]

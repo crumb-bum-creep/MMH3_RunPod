@@ -27,10 +27,13 @@ memory:
   # RAM flat in your d2103 build.
   unload_on_family_switch: true
   # After a job, if the container's working set is above this fraction of its
-  # limit, ask ComfyUI to drop cached outputs (models stay loaded).
+  # limit, ask ComfyUI to drop cached outputs. That also drops the loaded model,
+  # so it's skipped when the next job (or your next prompt) uses the same models.
   trim_after_job_above: 0.70
-  # Idle safety net: above this fraction with nothing running, unload everything.
+  # Idle safety net: above this fraction with nothing running for
+  # idle_unload_after_seconds, unload everything.
   idle_unload_above: 0.85
+  idle_unload_after_seconds: 600
   poll_seconds: 5
 
 prompting:

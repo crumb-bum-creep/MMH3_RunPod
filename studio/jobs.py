@@ -70,6 +70,7 @@ class Runner:
         self._drafting: set[str] = set()
         self._dirty = False
         self._last_idle_free = 0.0
+        self._last_finished = 0.0
         self._tasks: list[asyncio.Task] = []
 
     # ------------------------------------------------------------------ lifecycle
@@ -487,12 +488,24 @@ class Runner:
                 break
         self.resident = None
 
+    def _model_key(self, job: dict[str, Any]) -> tuple[str, str] | None:
+        """(family, diffusion model file) a job runs on: the same key means the same loaded models."""
+        try:
+            unet = loras.checkpoint_file(job["checkpoint"], job["family"])
+        except Exception:
+            return None
+        return (job["family"], unet) if unet else None
+
     async def _idle_housekeeping(self) -> None:
         mem_cfg = util.settings().get("memory") or {}
         if RESTART_REQUEST.exists():
             return
         m = memory.read()
+        # Only after a real pause: right after a job the models are what the next prompt needs, and a big
+        # checkpoint (plus the 25 GB text encoder) can sit above this line without being any danger.
+        idle_for = float(mem_cfg.get("idle_unload_after_seconds", 600))
         if (m.limited and m.fraction > float(mem_cfg.get("idle_unload_above", 0.85))
+                and _now() - self._last_finished > idle_for
                 and _now() - self._last_idle_free > 120 and not any(j["status"] == "running" for j in self.jobs.values())):
             log.info("idle memory at %.0f%%: unloading models", m.fraction * 100)
             self._last_idle_free = _now()
@@ -593,14 +606,27 @@ class Runner:
         }
 
     async def _after_job(self) -> None:
+        """Maybe drop ComfyUI's cache after a job.
+
+        ComfyUI's /free with free_memory resets its whole node cache, and that cache holds the
+        loaded diffusion model (the UNETLoader's output): the next job then loads the checkpoint
+        from disk again. So it's skipped when the next queued job runs on the same models, or when
+        nothing is queued (your next prompt almost always does). A 20-40 GB downloaded checkpoint
+        sits above the threshold on its own, which made every prompt reload it."""
+        self._last_finished = _now()
         mem_cfg = util.settings().get("memory") or {}
         m = memory.read()
         if m.limited and m.fraction > float(mem_cfg.get("trim_after_job_above", 0.70)):
-            log.info("memory at %.0f%% after job: dropping cached outputs", m.fraction * 100)
-            try:
-                await self.comfy.free(unload_models=False, free_memory=True)
-            except ComfyError:
-                pass
+            nxt = next((j for j in self._queue() if j["status"] != "running"), None)
+            if self.resident and (nxt is None or self._model_key(nxt) == self.resident):
+                log.info("memory at %.0f%% after job; keeping the models loaded for the next job", m.fraction * 100)
+            else:
+                log.info("memory at %.0f%% after job: dropping cached outputs", m.fraction * 100)
+                try:
+                    await self.comfy.free(unload_models=False, free_memory=True)
+                    self.resident = None  # the cache reset drops the loaded models too
+                except ComfyError:
+                    pass
         self._wake.set()
 
     async def _recover(self) -> None:

@@ -127,7 +127,9 @@ of that fix, Studio:
   container limit (12–32 GB).
 - **Keeps dynamic VRAM off** (`--disable-dynamic-vram`), which MiniMax INT8 needs
   (Comfy-Org/ComfyUI#15271).
-- **Drops cached outputs after a job** when RAM passes 70%, and has an idle safety net at 85%.
+- **Drops cached outputs after a job** when RAM passes 70%, unless the next job (or your next prompt)
+  uses the same models: ComfyUI's cache reset would drop the loaded model too. The idle safety net
+  (85%) only unloads after 10 minutes without a job.
 
 System shows the container-limit numbers, which are the ones the OOM killer uses.
 
