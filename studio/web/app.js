@@ -1648,11 +1648,14 @@ function ckRow(c) {
     const pct = d.total ? Math.round(100 * (d.done || 0) / d.total) : null;
     const amount = d.total ? `${bytes(d.done || 0)} of ${bytes(d.total)}` : d.done ? bytes(d.done) : "";
     const gate = S.live && S.live.gate && S.live.gate.state !== "open";
+    const stop = `<button class="btn small" data-ckstop="${esc(c.id)}" title="Stop downloading (what's arrived is kept; Resume carries on)">Cancel</button>`;
     if (d.state === "downloading") {
       sub = `Downloading${pct != null ? ` ${pct}%` : "…"}${amount ? ` · ${amount}` : ""}${d.note ? ` · <span class="faint">${esc(d.note)}</span>` : ""}`;
       bar = `<div class="bar amber" style="margin:6px 0 0"><i style="width:${pct || 2}%"></i></div>`;
+      action = stop;
     } else if (d.state === "queued") {
-      sub = gate ? "Waiting until the volume copy finishes" : "Queued";
+      sub = gate ? "Waiting until the volume copy finishes" : "Queued: downloads after the one in progress";
+      action = stop;
     } else if (d.state === "failed") {
       sub = `<span class="err">Couldn't download: ${esc((d.error || "").slice(0, 160))}</span>${d.done ? ` <span class="faint">(${bytes(d.done)} kept, Retry resumes)</span>` : ""}`;
       action = `<button class="btn small primary" data-ckget="${esc(c.id)}">Retry</button>`;
@@ -1667,6 +1670,11 @@ function ckRow(c) {
 }
 function bindCkRows() {
   $$("[data-rmck]").forEach((b) => b.onclick = async () => { if (!confirm("Remove this base model? Delete its file too?")) return; await api(`/api/checkpoints/${b.dataset.rmck}?file=1`, { method: "DELETE" }).catch(fail); S.boot = await api("/api/boot"); viewLoras(); });
+  $$("[data-ckstop]").forEach((b) => b.onclick = async () => {
+    b.disabled = true;
+    try { await api(`/api/checkpoints/${encodeURIComponent(b.dataset.ckstop)}/cancel`, { body: {} }); toast("Download stopped"); watchLoraDownloads(true); }
+    catch (e) { fail(e); b.disabled = false; }
+  });
   $$("[data-ckget]").forEach((b) => b.onclick = async () => {
     b.disabled = true;
     try { await api(`/api/checkpoints/${encodeURIComponent(b.dataset.ckget)}/install`, { body: {} }); toast("Downloading…"); watchLoraDownloads(true); }

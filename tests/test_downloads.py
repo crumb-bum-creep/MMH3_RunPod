@@ -264,3 +264,73 @@ def test_check_off_installs_a_direct_link_without_looking_it_up(workspace, monke
     ck = r["item"]
     assert ck["files"] == {"fl2v": "diffusion_models/big_unet.safetensors", "ref2v": "diffusion_models/big_unet.safetensors"}
     assert any(c["id"] == ck["id"] and c["download"] for c in loras.checkpoints())
+
+
+def test_removing_a_checkpoint_mid_download_frees_the_queue(workspace, monkeypatch):
+    """The bug: removing a base model while it downloaded left the download running (into a deleted
+    file), and the next checkpoint sat on Queued behind it until the whole file had streamed."""
+    import threading
+
+    loras.CHECKPOINTS.unlink(missing_ok=True)
+    started, release = threading.Event(), threading.Event()
+    versions = {
+        51: {"id": 51, "files": [{"id": 510, "name": "slow_a.safetensors", "size_kb": len(DATA) / 1024, "family": "any"}]},
+        52: {"id": 52, "files": [{"id": 520, "name": "next_b.safetensors", "size_kb": len(DATA) / 1024, "family": "any"}]},
+    }
+    monkeypatch.setattr(loras.civitai, "version", lambda vid: versions[int(vid)])
+    monkeypatch.setattr(loras.civitai, "download_url", lambda vid, fid: f"https://x/{vid}/{fid}")
+
+    class Slow(FakeResp):
+        def iter_content(self, chunk_size=1):
+            for i in range(0, len(self.body), 10000):
+                started.set()
+                release.wait(5)  # stalls until the test lets it go (like a 20 GB stream)
+                yield self.body[i:i + 10000]
+
+    def fake_get(url, **kw):
+        if "/51/" in url:
+            return Slow(200, DATA, {"Content-Length": str(len(DATA))})
+        return FakeResp(200, DATA, {"Content-Length": str(len(DATA))})
+
+    monkeypatch.setattr(loras.requests, "get", fake_get)
+    loras.add_checkpoint(51, 510)
+    assert started.wait(5)
+    loras.add_checkpoint(52, 520)
+    assert next(c for c in loras.checkpoints() if c["id"] == "civ52")["download"]["state"] == "queued"
+
+    loras.remove_checkpoint("civ51", delete_files=True)
+    release.set()
+    _drain()
+    assert (paths.MODELS / "diffusion_models/next_b.safetensors").read_bytes() == DATA
+    assert not (paths.MODELS / "diffusion_models/slow_a.safetensors").exists()
+    assert not (paths.MODELS / "diffusion_models/slow_a.safetensors.part").exists()
+    assert not loras._pending and not loras._cancelled
+
+
+def test_cancel_keeps_what_arrived_for_resume(workspace, monkeypatch):
+    import threading
+
+    loras.CHECKPOINTS.unlink(missing_ok=True)
+    started, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(loras.civitai, "version", lambda vid: {
+        "id": 61, "files": [{"id": 610, "name": "half_c.safetensors", "size_kb": len(DATA) / 1024, "family": "any"}]})
+    monkeypatch.setattr(loras.civitai, "download_url", lambda vid, fid: "https://x/61")
+
+    class Slow(FakeResp):
+        def iter_content(self, chunk_size=1):
+            for n, i in enumerate(range(0, len(self.body), 10000)):
+                if n == 2:
+                    started.set()
+                    release.wait(5)
+                yield self.body[i:i + 10000]
+
+    monkeypatch.setattr(loras.requests, "get", lambda url, **kw: Slow(200, DATA, {"Content-Length": str(len(DATA))}))
+    loras.add_checkpoint(61, 610)
+    assert started.wait(5)
+    loras.cancel_checkpoint("civ61")
+    release.set()
+    _drain()
+    part = paths.MODELS / "diffusion_models/half_c.safetensors.part"
+    assert part.exists() and 0 < part.stat().st_size < len(DATA)
+    row = next(c for c in loras.checkpoints() if c["id"] == "civ61")["download"]
+    assert row["state"] == "missing" and row["done"] == part.stat().st_size  # shown as Resume

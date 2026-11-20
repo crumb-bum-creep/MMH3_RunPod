@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.6.2
+
+- **Removing a base model while it downloads stops the download.** It used to carry on in the background,
+  writing into the deleted file (using disk you couldn't see) and holding up every checkpoint queued
+  behind it until the whole file had streamed. The next one now starts straight away. Removing or
+  uninstalling a LoRA stops its download too.
+- **Cancel** on a downloading or queued base model. What has arrived is kept, and Resume carries on from it.
+
 ## 2.6.1
 
 - **The "Switching fl2v → ref2v" note says what it's doing and why.** It now reads like *Unloading the

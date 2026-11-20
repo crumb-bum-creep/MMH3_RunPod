@@ -443,6 +443,10 @@ async def checkpoint_install(request: web.Request) -> web.Response:
     return ok(await asyncio.to_thread(loras.install_checkpoint, request.match_info["id"]))
 
 
+async def checkpoint_cancel(request: web.Request) -> web.Response:
+    return ok(await asyncio.to_thread(loras.cancel_checkpoint, request.match_info["id"]))
+
+
 async def checkpoint_delete(request: web.Request) -> web.Response:
     ck_id = request.match_info["id"]
     if any(c["id"] == ck_id and c["builtin"] for c in loras.checkpoints()):
@@ -743,6 +747,7 @@ def make_app() -> web.Application:
     r.add_post("/api/checkpoints", checkpoint_add)
     r.add_delete("/api/checkpoints/{id}", checkpoint_delete)
     r.add_post("/api/checkpoints/{id}/install", checkpoint_install)
+    r.add_post("/api/checkpoints/{id}/cancel", checkpoint_cancel)
     r.add_post("/api/install/lookup", install_lookup)
     r.add_post("/api/install", install_add)
     r.add_get("/api/civitai/search", civitai_search)

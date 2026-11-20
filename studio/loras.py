@@ -222,11 +222,17 @@ def upsert(entry: dict[str, Any]) -> dict[str, Any]:
         return match
 
 
+def _entry_keys(e: dict[str, Any]) -> set[str]:
+    return {f"url:{f['name']}" if f.get("url") else f"{e.get('version_id')}:{f.get('id')}" for f in _entry_files(e)}
+
+
 def remove(key: str, delete_files: bool = False) -> None:
     with _lock:
         items = catalog()
         gone = [e for e in items if _key(e) == key]
         _save([e for e in items if _key(e) != key])
+    for e in gone:
+        cancel(_entry_keys(e))
     if delete_files:
         names = [f["name"] for e in gone for f in _entry_files(e)] or [key]
         for n in names:
@@ -257,6 +263,7 @@ def uninstall(key: str) -> dict[str, Any]:
     entry = next((e for e in catalog() if _key(e) == key), None)
     if entry is None:
         raise civitai.CivitaiError("that LoRA isn't in the catalog")
+    cancel(_entry_keys(entry))
     for f in _entry_files(entry):
         p = (LORA_DIR / f["name"]).resolve()
         if LORA_DIR.resolve() in p.parents:
@@ -337,8 +344,8 @@ def _checkpoint_progress(ck: dict[str, Any]) -> dict[str, Any]:
             key = next((k for k in saved if k.startswith(prefix)), key)
         st = _live(key, saved.get(key) or {})
         part = UNET_DIR / (f["name"] + ".part")
-        if not st.get("done") and part.exists():
-            st["done"] = part.stat().st_size
+        if part.exists() and (st.get("state") != "downloading" or not st.get("done")):
+            st["done"] = part.stat().st_size  # what's really on disk (what Resume carries on from)
         st.setdefault("total", int(float(f.get("size_kb") or 0) * 1024) or None)
         rows.append(st)
     if not rows:
@@ -496,12 +503,34 @@ def resume_checkpoints() -> None:
             log.warning("can't resume checkpoint %s: %s", ck.get("id"), exc)
 
 
+def _checkpoint_keys(ck: dict[str, Any]) -> set[str]:
+    """Download status keys of a checkpoint's files (including ones queued before `downloads` was saved)."""
+    keys = {f"url:{f['name']}" if f.get("url") else f"ck{ck.get('version_id')}:{f.get('id')}"
+            for f in ck.get("downloads") or []}
+    prefix = f"ck{ck.get('version_id')}:"
+    with _lock:
+        keys |= {_job_key(*it) for items in _queues.values() for it in items if _job_key(*it).startswith(prefix)}
+        keys |= {k for k in _pending if k.startswith(prefix)}
+    return keys
+
+
+def cancel_checkpoint(ck_id: str) -> dict[str, Any]:
+    """Stop a checkpoint's download; its .part stays, so Resume carries on from there."""
+    ck = next((c for c in checkpoints() if c["id"] == ck_id), None)
+    if ck is None:
+        raise civitai.CivitaiError("that base model isn't in your list")
+    cancel(_checkpoint_keys(ck))
+    return ck
+
+
 def remove_checkpoint(ck_id: str, delete_files: bool = False) -> None:
     with _lock:
         data = util.read_json(CHECKPOINTS, {}) or {}
         items = data.get("items") or []
         gone = [c for c in items if c.get("id") == ck_id]
         util.write_json(CHECKPOINTS, {"items": [c for c in items if c.get("id") != ck_id]})
+    for c in gone:  # a download still running would carry on into a deleted file and hold up the next one
+        cancel(_checkpoint_keys(c))
     if delete_files:
         for c in gone:
             for rel in set(c.get("files", {}).values()):
@@ -524,6 +553,7 @@ RETRIES = 8
 _queues: dict[str, list[tuple[str, dict[str, Any]]]] = {"small": [], "big": []}
 _workers: dict[str, threading.Thread] = {}
 _pending: set[str] = set()   # status keys queued or downloading, so a second tap doesn't double up
+_cancelled: set[str] = set()  # status keys of running downloads asked to stop (Cancel, or the entry removed)
 log = util.setup_logging("loras")
 
 
@@ -533,6 +563,37 @@ class _Retry(Exception):
 
 class _Fatal(Exception):
     """A failure no retry will fix (refused, not a model file, disk full)."""
+
+
+class _Cancelled(Exception):
+    """Cancel was tapped, or the entry was removed, while it downloaded."""
+
+
+def cancel(keys: set[str] | list[str]) -> int:
+    """Stop downloads by status key: queued ones leave their lane at once, a running one stops
+    within a chunk (8 MB). Returns how many were stopped."""
+    keys = set(keys)
+    n = 0
+    with _lock:
+        for lane, items in _queues.items():
+            keep = [it for it in items if _job_key(*it) not in keys]
+            n += len(items) - len(keep)
+            for it in items:
+                if _job_key(*it) in keys:
+                    _pending.discard(_job_key(*it))
+            _queues[lane] = keep
+        running = keys & _pending  # still pending after the queues were emptied of them: in progress
+        _cancelled.update(running)
+        n += len(running)
+        for k in keys:
+            if k not in running:
+                _set_status(k, state=None, error=None, note=None)
+    return n
+
+
+def _check_cancel(status_key: str) -> None:
+    if status_key in _cancelled:
+        raise _Cancelled()
 
 
 def _set_status(key: str, **values: Any) -> None:
@@ -610,6 +671,7 @@ def _attempt(url: str, tmp: Path, status_key: str) -> tuple[int, int | None]:
         try:
             with tmp.open(mode) as out:
                 for chunk in r.iter_content(chunk_size=8 * 1024 * 1024):
+                    _check_cancel(status_key)
                     out.write(chunk)
                     done += len(chunk)
                     if time.time() - last > 1.5:
@@ -643,6 +705,7 @@ def _download(url_fn, file: dict[str, Any], dest: Path, status_key: str, retries
     last_error = "download failed"
     for attempt in range(1, retries + 1):
         try:
+            _check_cancel(status_key)
             done, total = _attempt(url_fn(), tmp, status_key)
             if total and done < total:
                 raise _Retry(f"the connection ended early ({done // (1024 * 1024)} of {total // (1024 * 1024)} MB)")
@@ -652,6 +715,12 @@ def _download(url_fn, file: dict[str, Any], dest: Path, status_key: str, retries
             _set_status(status_key, state="ready", done=done, total=total or done, error=None)
             log.info("downloaded %s (%d MB)", dest.name, done // (1024 * 1024))
             return True
+        except _Cancelled:
+            with _lock:
+                _cancelled.discard(status_key)
+            _set_status(status_key, state=None, error=None, note=None, done=None)
+            log.info("download of %s cancelled", dest.name)
+            return False
         except _Fatal as exc:
             last_error = str(exc)
             break
@@ -661,7 +730,10 @@ def _download(url_fn, file: dict[str, Any], dest: Path, status_key: str, retries
             if attempt < retries:
                 _set_status(status_key, state="downloading", error=None, attempt=attempt + 1,
                             note=f"retrying: {last_error}")
-                time.sleep(min(60, 5 * attempt))
+                for _ in range(min(60, 5 * attempt)):  # wait, but stop at once on Cancel
+                    if status_key in _cancelled:
+                        break
+                    time.sleep(1)
         except Exception as exc:  # anything else: report it, keep the .part for a Retry
             last_error = f"{type(exc).__name__}: {exc}"[:200]
             break
@@ -733,6 +805,7 @@ def _work(lane: str) -> None:
         finally:
             with _lock:
                 _pending.discard(key)
+                _cancelled.discard(key)
 
 
 def enqueue_entry(entry: dict[str, Any], force: bool = False) -> None:
