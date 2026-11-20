@@ -24,7 +24,7 @@ MAX_UPLOAD = 4 * 1024 ** 3
 SETTABLE = {
     "memory.unload_on_family_switch": bool, "memory.trim_after_job_above": float,
     "memory.idle_unload_above": float, "output.crf": int, "output.delete_silent_twin": bool,
-    "prompting.model": str, "prompting.reasoning_effort": str, "eros_enabled": bool,
+    "prompting.model": str, "prompting.reasoning_effort": str, "eros_enabled": bool, "lokken_enabled": bool,
     "civitai.domain": str, "preview.animated": bool,
 }
 LOG_FILES = {"comfyui": "comfyui.log", "studio": "studio.log", "provision": "provision.log",
@@ -582,6 +582,8 @@ async def system_settings(request: web.Request) -> web.Response:
         util.save_setting(key, SETTABLE[key](value))
     if body.get("eros_enabled"):
         _spawn_provision(["core", "eros"])
+    if body.get("lokken_enabled"):
+        _spawn_provision(["core", "lokken"])
     return ok()
 
 
@@ -611,7 +613,7 @@ async def system_action(request: web.Request) -> web.Response:
         (paths.STATE / "restart_comfy.request").touch()
         runner.resident = None
     elif action == "provision":
-        _spawn_provision([g for g in (body.get("groups") or ["core"]) if g in ("core", "eros")])
+        _spawn_provision([g for g in (body.get("groups") or ["core"]) if g in ("core", "eros", "lokken")])
     elif action == "gate-skip":
         bootgate.skip()
     elif action == "key":

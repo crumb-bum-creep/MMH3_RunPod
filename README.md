@@ -69,6 +69,11 @@ stays available on 8188.
 - **Image editing (ComfyUI).** Open ComfyUI on 8188 → Workflows → *Studio extras* for the MiniMax
   H3 Image Editing workflows (v1 simple, v2 with references and the experimental image VAE). They
   download on boot with `CIVITAI_TOKEN`; System → ComfyUI workflows shows anything they're missing.
+- **Eros two-pass workflows (ComfyUI).** LokkenJP's *H3 Turbo 2-Pass Eros b7* workflows (simple, and
+  advanced with RefMods) are in the same *Studio extras* folder, with their node packs in the image.
+  Their models (Eros beta7 fix1 HQ, 18.7 GB, plus the latent upscalers) are an optional download:
+  System → ComfyUI workflows → **Get models**, kept on later boots. They use the pod's own text
+  encoder, VAEs and preview decoder.
 - **More → LoRAs and models.** Your catalog, plus **Browse CivitAI** (search, bookmarks and your
   collections), with LoRAs and base checkpoints filtered to MiniMax H3, and **Add by link or id**:
   a CivitAI model page, download link, version id or AIR, a Hugging Face file or repo link (or

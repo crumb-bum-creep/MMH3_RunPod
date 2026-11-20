@@ -568,10 +568,6 @@ def test_workflows_install_from_civitai_and_keep_your_edits(workspace, monkeypat
 
     from studio import civitai, workflows
 
-    monkeypatch.delenv("CIVITAI_TOKEN", raising=False)
-    workflows.fetch()
-    assert all(v["state"] == "needs_token" for v in util.read_json(workflows.STATUS, {}).values())
-
     class Resp:
         status_code = 200
 
@@ -582,12 +578,21 @@ def test_workflows_install_from_civitai_and_keep_your_edits(workspace, monkeypat
             return {"nodes": [{"type": "VAELoader", "widgets_values": ["x.safetensors"]}]}
 
     calls = []
-    monkeypatch.setenv("CIVITAI_TOKEN", "tok")
     monkeypatch.setattr(workflows.requests, "get", lambda url, **kw: calls.append(url) or Resp())
+    monkeypatch.delenv("CIVITAI_TOKEN", raising=False)
     workflows.fetch()
-    names = {w["filename"] for w in workflows.manifest()["workflows"]}
+    manifest = workflows.manifest()["workflows"]
+    status = util.read_json(workflows.STATUS, {})
+    assert all(status[w["id"]]["state"] == "needs_token" for w in manifest if w.get("civitai"))
+    assert all(status[w["id"]]["state"] == "ready" for w in manifest if w.get("url"))  # Hugging Face: no token
+    assert sorted(calls) == sorted(w["url"] for w in manifest if w.get("url"))
+
+    calls.clear()
+    monkeypatch.setenv("CIVITAI_TOKEN", "tok")
+    workflows.fetch()
+    names = {w["filename"] for w in manifest}
     assert {p.name for p in workflows.folder().iterdir()} == names
-    assert all("token=tok" in u and "fileId=" in u for u in calls)
+    assert calls and all("token=tok" in u and "fileId=" in u for u in calls)  # only the CivitAI ones were missing
     edited = workflows.folder() / sorted(names)[0]
     edited.write_text(json.dumps({"nodes": [], "mine": True}))
     calls.clear()

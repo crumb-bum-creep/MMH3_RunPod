@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.6.0
+
+- **ComfyUI 0.45** (base image `cu130-comfy0.45.0-989d93d0`, same CUDA 13 / torch 2.11). It loads
+  W6A8 checkpoints and checkpoints with PDD heads baked in (Eros beta7 fix1), and has the native H3
+  latent upscaler. Studio's own nodes have the same inputs as on 0.36; CI validates every Studio graph
+  against 0.45 before an image is built.
+- **LokkenJP's Eros two-pass workflows in ComfyUI** (Workflows → *Studio extras*): *Eros beta7 two-pass
+  (simple)* and *(advanced, RefMods)*, from LokkenJP/TenEros_Max_optimized_learned. Their node packs are in
+  the image, pinned: rgthree, MiniMaxH3Mod, the H3 latent upscaler, H3 PowerLoraStack, Lokken VideoTools and
+  NVIDIA VFX (RTX super resolution / frame generation). Their models are a new optional group, `lokken`
+  (Eros beta7 fix1 activation-learned HQ, 18.7 GB, and the 2D/3D latent upscalers): System → ComfyUI
+  workflows → **Get models** downloads them and keeps them on later boots. File names are fitted to the pod
+  on install: the preview decoder `taeh3_2d_kijai.safetensors` is the pod's `taeh3.safetensors` under
+  another name (same SHA-256), and the workflows use the pod's text encoder and video VAE instead of
+  downloading 18 GB of alternates. CI checks that every node in both workflows registers.
+- Workflows in `config/workflows.yaml` can come from a plain `url:` (no CivitAI token needed).
+
 ## 2.5.1
 
 - **A downloaded checkpoint no longer reloads on every prompt.** After each job, Studio asked ComfyUI

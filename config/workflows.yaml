@@ -1,7 +1,8 @@
 # ComfyUI workflows Studio installs into ComfyUI's Workflows sidebar
 # (/workspace/ComfyUI/user/default/workflows/<folder>/). They are downloaded on
 # the pod from their source, not bundled in this repo: CivitAI files here need
-# a logged-in account, so the pod uses CIVITAI_TOKEN. An existing file is never
+# a logged-in account, so the pod uses CIVITAI_TOKEN; `url:` ones (Hugging Face)
+# don't. `group:` is the models.yaml download group the workflow's models are in. An existing file is never
 # overwritten, so your edits in ComfyUI are kept (System → Download again
 # replaces it with the original).
 #
@@ -30,8 +31,28 @@ model_aliases:
   minimax_h3_ref2va_pruned_fp8_scaled.safetensors: minimax_h3_ref2va_pruned_int8_convrot.safetensors
   minimax_h3_ref2va_pruned_w6a8.safetensors: minimax_h3_ref2va_pruned_int8_convrot.safetensors
   minimax_h3_video_vae_int8_convrot.safetensors: minimax_h3_video_vae_fp16.safetensors
+  # Byte-identical to vae_approx/taeh3.safetensors (Kijai's 2D TAE, same SHA-256), renamed by t8star/Taeh3-Comfy
+  taeh3_2d_kijai.safetensors: taeh3.safetensors
+  # LokkenJP's compact W4/W6 text encoder: the pod's official INT8 ConvRot encoder does the same job
+  qwen3vl_32b_minimax_h3_native_w4g128_w6protected_15.35gb.safetensors: qwen3vl_32b_minimax_h3_int8_convrot.safetensors
 
 workflows:
+  - id: eros_2pass_simple
+    title: Eros beta7 two-pass (simple)
+    filename: H3 Turbo 2-Pass Eros b7 (simple).json
+    url: https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/resolve/main/SampleWorkFlowTwoPassOptimized/H3_Turbo_2Pass_ErosMax_b7_simple_v7.json
+    source: https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/tree/main/SampleWorkFlowTwoPassOptimized
+    note: R2V at low resolution, learned latent upscale, then a refine pass. LokkenJP's Eros beta7 fix1 HQ.
+    group: lokken
+    needs: [lokken_eros_b7_fix1, latent_upscaler_2d]
+  - id: eros_2pass_advanced
+    title: Eros beta7 two-pass (advanced, RefMods)
+    filename: H3 Turbo 2-Pass Eros b7 (advanced, refmods).json
+    url: https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/resolve/main/SampleWorkFlowTwoPassOptimized/H3_Turbo_2Pass_ErosMax_b7_advanced_refmods_v9.json
+    source: https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/tree/main/SampleWorkFlowTwoPassOptimized
+    note: The simple workflow plus saved reference mods, continuation and RTX frame generation.
+    group: lokken
+    needs: [lokken_eros_b7_fix1, latent_upscaler_2d, latent_upscaler_3d]
   - id: image_edit_v2
     title: Image editing v2 (with references)
     filename: MiniMax H3 Image Editing v2 (references).json

@@ -1,7 +1,7 @@
 """Extra ComfyUI workflows (config/workflows.yaml), installed into ComfyUI's Workflows sidebar.
 
-They are fetched on the pod from their source (CivitAI needs CIVITAI_TOKEN for
-these), never bundled in the image, and never overwritten once present, so
+They are fetched on the pod from their source (CivitAI needs CIVITAI_TOKEN;
+Hugging Face `url:` entries don't), never bundled in the image, and never overwritten once present, so
 edits made in ComfyUI survive restarts. `check()` compares a downloaded
 workflow with what this ComfyUI has: node types it doesn't know and model
 files that aren't on disk, so a missing piece shows up in System instead of
@@ -55,14 +55,15 @@ def fetch(force: bool = False, only: str | None = None) -> dict[str, Any]:
             _set(wf["id"], state="ready", error=None)
             continue
         civ = wf.get("civitai") or {}
-        if not civitai.token():
+        if civ and not civitai.token():
             _set(wf["id"], state="needs_token", error="Set CIVITAI_TOKEN on the pod: CivitAI only lets logged-in accounts download this workflow.")
             continue
         try:
-            r = requests.get(civitai.download_url(int(civ["version_id"]), civ.get("file_id")),
-                             headers={"User-Agent": "MMH3-Studio"}, timeout=(20, 120))
+            url = wf.get("url") or civitai.download_url(int(civ["version_id"]), civ.get("file_id"))
+            r = requests.get(url, headers={"User-Agent": "MMH3-Studio"}, timeout=(20, 120))
             if r.status_code in (401, 403):
-                raise RuntimeError("CivitAI refused the download. Check CIVITAI_TOKEN.")
+                raise RuntimeError("CivitAI refused the download. Check CIVITAI_TOKEN." if civ
+                                   else f"the download was refused (HTTP {r.status_code})")
             r.raise_for_status()
             data = r.json()
             if not isinstance(data, dict) or not ("nodes" in data or any(isinstance(v, dict) and "class_type" in v
@@ -208,7 +209,8 @@ def listing(node_types: set[str] | None = None) -> list[dict[str, Any]]:
         row = {"id": wf["id"], "title": wf["title"], "note": wf.get("note") or "", "source": wf.get("source"),
                "path": str(dest.relative_to(paths.COMFY_USER / "default" / "workflows")),
                "installed": dest.exists(), "state": "ready" if dest.exists() else st.get("state") or "missing",
-               "error": None if dest.exists() else st.get("error"), "needs": wf.get("needs") or []}
+               "error": None if dest.exists() else st.get("error"), "needs": wf.get("needs") or [],
+               "group": wf.get("group")}
         if dest.exists():
             try:
                 row.update(check(json.loads(dest.read_text(encoding="utf-8")), node_types))

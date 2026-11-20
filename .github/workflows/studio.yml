@@ -16,7 +16,7 @@ permissions:
   packages: write
 
 env:
-  COMFY_COMMIT: 3dd559d            # the ComfyUI commit in the base image
+  COMFY_COMMIT: 989d93d0           # the ComfyUI commit in the base image (0.45.0)
   REFPACK_COMMIT: 7012734eabf6f98063d6eaf8ce1f9264ee803664
   KJ_COMMIT: 3f20054214fec9f9234fd3841ae6f1e4287948f6
   VHS_COMMIT: 4ee72c065db22c9d96c2427954dc69e7b908444b
@@ -59,11 +59,28 @@ jobs:
             set -- $spec; git clone --filter=blob:none "$2" "$1"; git -C "$1" checkout "$3"
             [ -f "$1/requirements.txt" ] && pip install -r "$1/requirements.txt"
           done
+          # The sidebar workflows' node packs, at the Dockerfile's pins (GPU-only NVIDIA VFX may not install here).
+          for spec in "rgthree-comfy https://github.com/rgthree/rgthree-comfy bc48c6aaeca87bedbc14245d89f9bc6be37a630e" \
+                      "ComfyUI-MiniMaxH3Mod https://github.com/Luisacaotica/ComfyUI-MiniMaxH3Mod 54f93eb6569fe35c9303e9bceb1c8b66c5722bbf" \
+                      "Comfyui_Minimax_h3_latent_Upscaler https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler f34cadb19f10fee7e36091b690cac39b4eb40573" \
+                      "ComfyUI-H3-PowerLoraStack https://github.com/cicalooo/ComfyUI-H3-PowerLoraStack 55da4ee624a6d730c3853cd7309892ec38257a60" \
+                      "ComfyUI-Lokken-VideoTools https://github.com/LordLocksley/ComfyUI-Lokken-VideoTools 6e9ba890b4ffdd9f378652bd608559c918de8d6e" \
+                      "ComfyUI_Nvidia_VFX_Nodes https://github.com/Comfy-Org/ComfyUI_Nvidia_VFX_Nodes 38d790ded00650681fa3645362efe28c8560cf40"; do
+            set -- $spec; git clone --filter=blob:none "$2" "$1"; git -C "$1" checkout "$3"
+            if [ -f "$1/requirements.txt" ]; then
+              grep -viE '^\s*(torch|torchvision|torchaudio)\b' "$1/requirements.txt" > /tmp/req.txt || true
+              pip install -r /tmp/req.txt || echo "requirements for $1 didn't install (GPU-only?)"
+            fi
+          done
       - name: Validate graphs
         run: |
           cd /tmp/comfy && (python main.py --cpu --listen 127.0.0.1 --port 8188 --disable-dynamic-vram > /tmp/comfy.log 2>&1 &)
           for i in $(seq 1 90); do curl -sf 127.0.0.1:8188/system_stats >/dev/null && break; sleep 2; done
           cd "$GITHUB_WORKSPACE" && python scripts/validate_graphs.py --setup-dummies /tmp/comfy || { tail -60 /tmp/comfy.log; exit 1; }
+      - name: Sidebar workflows' nodes all load
+        run: |
+          grep -A12 "Import times for custom nodes" /tmp/comfy.log || true
+          python scripts/check_workflow_nodes.py --comfy http://127.0.0.1:8188 || { grep -iE -B2 -A8 "IMPORT FAILED|Traceback" /tmp/comfy.log | tail -80; exit 1; }
 
   build:
     needs: [test, validate-graphs]

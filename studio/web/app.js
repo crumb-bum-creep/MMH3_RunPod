@@ -2015,7 +2015,7 @@ async function viewSystem() {
     <div class="section-title"><h2>Models</h2><button class="btn small ghost" data-act="provision">Check again</button></div>
     ${d.gate && d.gate.state !== "open" ? (S.live ? ((S.live.gate = d.gate), gateNote()) : "") : d.gate && d.gate.reason ? `<p class="note faint" style="margin-top:0">Boot volume check: ${esc(d.gate.reason)}.</p>` : ""}
     <div class="list">${models.map((m) => `<div><span class="dot ${m.present ? "ok" : m.state === "failed" ? "bad" : m.state === "downloading" ? "warn" : ""}"></span>
-      <div class="grow"><div style="font-size:14px;overflow-wrap:anywhere">${esc(m.file.split("/").pop())}</div><div class="sub">${m.present ? "ready" : m.state === "downloading" ? `downloading ${m.total ? Math.round(100 * (m.done || 0) / m.total) + "%" : ""}` : m.state === "failed" ? `failed: ${esc(m.error || "")}` : m.group === "eros" ? "optional" : esc(m.state)}</div></div></div>`).join("")}</div>
+      <div class="grow"><div style="font-size:14px;overflow-wrap:anywhere">${esc(m.file.split("/").pop())}</div><div class="sub">${m.present ? "ready" : m.state === "downloading" ? `downloading ${m.total ? Math.round(100 * (m.done || 0) / m.total) + "%" : ""}` : m.state === "failed" ? `failed: ${esc(m.error || "")}` : m.group !== "core" ? "optional" : esc(m.state)}</div></div></div>`).join("")}</div>
 
     <div class="section-title"><h2>Services</h2></div>
     <div class="list">${Object.entries(d.services).filter(([, s]) => s && typeof s === "object").map(([k, s]) => `<div><span class="dot ${s.alive ? "ok" : "bad"}"></span><div class="grow">${esc(k)}</div><span class="sub">${s.restarts ? `${s.restarts} restarts` : ""}</span></div>`).join("")}
@@ -2028,8 +2028,10 @@ async function viewSystem() {
       const dot = !w.installed ? (w.state === "failed" || w.state === "needs_token" ? "bad" : "warn") : issues.length ? "warn" : "ok";
       const sub = !w.installed ? esc(w.error || (w.state === "missing" ? "not downloaded yet (downloads on boot)" : w.state))
         : issues.length ? `Missing in this ComfyUI: ${esc(issues.join(", "))}` : `Ready · ${esc(w.path)}`;
+      const getModels = w.group && w.installed && (w.missing_models || []).length;
       return `<div><span class="dot ${dot}"></span><div class="grow">${esc(w.title)}<div class="sub">${esc(w.note)}</div><div class="sub">${sub}</div></div>
-        <button class="btn small" data-wf="${esc(w.id)}" title="${w.installed ? "Replace it with the original from CivitAI (your edits in ComfyUI are lost)" : "Download it now"}">${w.installed ? "Reset" : "Get"}</button></div>`;
+        ${getModels ? `<button class="btn small primary" data-wfgroup="${esc(w.group)}" title="Download the models this workflow needs (kept on later boots)">Get models</button>` : ""}
+        <button class="btn small" data-wf="${esc(w.id)}" title="${w.installed ? "Replace it with the original (your edits in ComfyUI are lost)" : "Download it now"}">${w.installed ? "Reset" : "Get"}</button></div>`;
     }).join("")}</div>` : ""}
 
     <div class="section-title"><h2>Keys</h2></div>
@@ -2060,6 +2062,11 @@ async function viewSystem() {
     } catch (e) { fail(e); }
   });
   bindGateSkip(v);
+  $$("[data-wfgroup]").forEach((b) => b.onclick = async () => {
+    b.disabled = true;
+    try { await api("/api/system/settings", { method: "PUT", body: { [`${b.dataset.wfgroup}_enabled`]: true } }); toast("Downloading the workflow's models… progress is under Models"); setTimeout(viewSystem, 1500); }
+    catch (e) { fail(e); b.disabled = false; }
+  });
   $$("[data-wf]").forEach((b) => b.onclick = async () => {
     const reset = b.textContent.trim() === "Reset";
     if (reset && !confirm("Replace this workflow with the original from CivitAI? Changes you saved to it in ComfyUI are lost.")) return;

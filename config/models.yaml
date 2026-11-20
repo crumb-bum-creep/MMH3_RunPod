@@ -6,6 +6,8 @@
 #   core  - downloaded automatically on every boot until present
 #   eros  - optional base checkpoint; downloaded when enabled in System or with
 #           MMH3_DOWNLOAD_EROS=true
+#   lokken - models for the two-pass Eros ComfyUI workflows; downloaded once you
+#           tap Get models in System -> ComfyUI workflows
 # used_by: which generation families need the file (fl2v = T2V/I2V, ref2v = R2V)
 # role: turbo marks a turbo LoRA. A family only waits for the turbo LoRA its
 #       recipe uses, so a new one downloading never blocks the others.
@@ -116,6 +118,33 @@ models:
     group: eros
     used_by: []
     min_mb: 1000
+
+  # Two-pass Eros workflows (ComfyUI only; config/workflows.yaml). Optional group:
+  # downloaded from System -> ComfyUI workflows -> Get models, then kept on boot.
+  lokken_eros_b7_fix1:
+    # Eros Max beta7 fix1, LokkenJP's activation-learned W6A8/INT8 HQ (PDD heads baked in)
+    file: diffusion_models/10Eros_Max_h3_8stepTURBO_beta7_fix1_activation_learned_HQ.safetensors
+    hf: LokkenJP/TenEros_Max_optimized_learned
+    path: 10Eros_Max_h3_8stepTURBO_beta7_fix1_activation_learned_HQ.safetensors
+    group: lokken
+    used_by: []
+    min_mb: 17000
+
+  latent_upscaler_2d:
+    file: latent_upscale_models/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors
+    hf: LBH-123-AI/Minimax_h3_latent_Upscaler
+    path: minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors
+    group: lokken
+    used_by: []
+    min_mb: 300
+
+  latent_upscaler_3d:
+    file: latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors
+    hf: LBH-123-AI/Minimax_h3_latent_Upscaler
+    path: minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors
+    group: lokken
+    used_by: []
+    min_mb: 600
 
 # Base checkpoints selectable per generation. "stock" picks the family's own
 # diffusion model; any other entry replaces it for every family it lists.

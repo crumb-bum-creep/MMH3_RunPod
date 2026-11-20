@@ -240,12 +240,14 @@ def run(groups: list[str]) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--group", action="append", default=None,
-                        help="manifest group(s) to fetch; default core (+eros when enabled)")
+                        help="manifest group(s) to fetch; default core (+eros / lokken when enabled)")
     args = parser.parse_args()
     groups = args.group or ["core"]
     if args.group is None and (os.environ.get("MMH3_DOWNLOAD_EROS", "").lower() in ("1", "true", "yes")
                                or util.settings().get("eros_enabled")):
         groups.append("eros")
+    if args.group is None and util.settings().get("lokken_enabled"):
+        groups.append("lokken")  # the two-pass workflows' models, once you asked for them
     raise SystemExit(run(groups))
 
 
