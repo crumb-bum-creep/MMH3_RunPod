@@ -19,6 +19,7 @@ import random
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from . import graph, library, loras, memory, paths, prompting, provision, recipes, util
@@ -62,6 +63,7 @@ class Runner:
         self.comfy = comfy
         self.jobs: dict[str, dict[str, Any]] = {}
         self.resident: tuple[str, str] | None = None
+        self.resident_job: dict[str, Any] | None = None  # which job loaded the resident models, for the switch note
         self.paused = False
         self.previews: dict[str, tuple[int, bytes, str]] = {}
         self._wake = asyncio.Event()
@@ -79,7 +81,7 @@ class Runner:
         saved = util.read_json(JOBS_FILE, {}) or {}
         for job in saved.get("jobs") or []:
             if job.get("status") in ("drafting", "waiting", "unloading"):
-                job["status"] = "queued"
+                job.update(status="queued", stage="", note="")  # a note like "Switching…" no longer applies
             self.jobs[job["id"]] = job
         self.paused = bool(saved.get("paused"))
         self.comfy.on_event(self._on_event)
@@ -373,8 +375,9 @@ class Runner:
         key = (job["family"], files["unet"])
         mem_cfg = util.settings().get("memory") or {}
         if self.resident and self.resident != key and mem_cfg.get("unload_on_family_switch", True):
-            self._touch(job, status="unloading", stage="unloading previous models",
-                        note=f"Switching {self.resident[0]} → {key[0]}")
+            note = self._switch_note(key)
+            log.info("job %s (%s): %s", job["id"], job["mode"], note)
+            self._touch(job, status="unloading", stage="unloading previous models", note=note)
             await self._unload_all()
         if job["status"] == "cancelled":
             return
@@ -387,6 +390,7 @@ class Runner:
             self._touch(job, status="failed", error=str(exc), stage="")
             return
         self.resident = key
+        self.resident_job = {"id": job["id"], "mode": job["mode"], "at": _now()}
         self._touch(job, status="running", prompt_id=pid, started=_now(), stage="starting", note="",
                     step=0, total_steps=job["recipe"]["steps"])
         await self._await_completion(job)
@@ -487,6 +491,21 @@ class Runner:
             if stable >= 3:
                 break
         self.resident = None
+
+    def _switch_note(self, key: tuple[str, str]) -> str:
+        """Why this job unloads first, in words: which family / base model, and which earlier job loaded it."""
+        names = {"fl2v": "T2V/I2V", "ref2v": "R2V"}
+        old = self.resident or ("", "")
+        by = self.resident_job or {}
+        when = ""
+        if by.get("at"):
+            mins = int((_now() - by["at"]) // 60)
+            when = "just now" if mins < 1 else f"{mins} min ago"
+        source = f" (loaded by your {({'t2v': 'Text', 'i2v': 'Image', 'r2v': 'Reference'}).get(by.get('mode'), '')} clip {when})" \
+            if by.get("mode") else ""
+        if old[0] != key[0]:
+            return f"Unloading the {names.get(old[0], old[0])} models{source} to load {names.get(key[0], key[0])}"
+        return (f"Switching base model: {Path(old[1]).stem} → {Path(key[1]).stem}{source}")
 
     def _model_key(self, job: dict[str, Any]) -> tuple[str, str] | None:
         """(family, diffusion model file) a job runs on: the same key means the same loaded models."""

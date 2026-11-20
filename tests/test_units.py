@@ -810,3 +810,42 @@ def test_idle_unload_waits_for_a_real_pause(workspace, monkeypatch):
     runner._last_finished = jobs._now() - 3600
     asyncio.run(runner._idle_housekeeping())
     assert unloads == [1]
+
+
+def test_switch_note_says_what_is_unloaded_and_why(workspace):
+    from studio import jobs
+
+    class FakeComfy:
+        def on_event(self, cb):
+            pass
+
+    r = jobs.Runner(FakeComfy())
+    r.resident = ("fl2v", "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors")
+    r.resident_job = {"id": "a", "mode": "i2v", "at": jobs._now() - 300}
+    note = r._switch_note(("ref2v", "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors"))
+    assert note == "Unloading the T2V/I2V models (loaded by your Image clip 5 min ago) to load R2V"
+    r.resident = ("ref2v", "diffusion_models/stock.safetensors")
+    r.resident_job = {"id": "b", "mode": "r2v", "at": jobs._now()}
+    assert r._switch_note(("ref2v", "diffusion_models/eros.safetensors")) == \
+        "Switching base model: stock → eros (loaded by your Reference clip just now)"
+
+
+def test_a_restart_clears_a_stale_switching_note(workspace):
+    import asyncio
+
+    from studio import jobs, util
+
+    class FakeComfy:
+        def on_event(self, cb):
+            pass
+
+    util.write_json(jobs.JOBS_FILE, {"jobs": [{"id": "s1", "status": "unloading", "created": 1.0, "stage": "unloading previous models",
+                                               "note": "Switching fl2v → ref2v"}]})
+    r = jobs.Runner(FakeComfy())
+
+    async def go():
+        await r.start()
+        await r.stop()
+    asyncio.run(go())
+    assert (r.jobs["s1"]["status"], r.jobs["s1"]["note"]) == ("queued", "")
+    jobs.JOBS_FILE.unlink(missing_ok=True)

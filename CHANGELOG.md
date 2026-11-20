@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.6.1
+
+- **The "Switching fl2v → ref2v" note says what it's doing and why.** It now reads like *Unloading the
+  T2V/I2V models (loaded by your Image clip 4 min ago) to load R2V*, or *Switching base model: stock →
+  eros*, and each switch is written to studio.log with the job. Studio only unloads when the last job it
+  ran used the other family or another base model; R2V after R2V never unloads (an end-to-end test
+  checks this), so the note now names the job that caused it.
+- A job that was mid-switch when Studio restarted no longer keeps showing that stale note while queued.
+
 ## 2.6.0
 
 - **ComfyUI 0.45** (base image `cu130-comfy0.45.0-989d93d0`, same CUDA 13 / torch 2.11). It loads
