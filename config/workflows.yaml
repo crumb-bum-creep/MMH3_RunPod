@@ -39,10 +39,12 @@ model_aliases:
   qwen3vl_32b_minimax_h3_native_w4g128_w6protected_15.35gb.safetensors: qwen3vl_32b_minimax_h3_int8_convrot.safetensors
 
 workflows:
+  # LokkenJP's workflows are pinned to the repo commit they were checked against (node by node, in CI):
+  # the author reorganises the folders and revises the files often.
   - id: eros_2pass_simple
     title: Eros beta7 two-pass (simple)
     filename: H3 Turbo 2-Pass Eros b7 (simple).json
-    url: https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/resolve/main/SampleWorkFlowTwoPassOptimized/H3_Turbo_2Pass_ErosMax_b7_simple_v7.json
+    url: https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/resolve/b3c2377e0fd118778fc2c655c1cc3a6c1aa84eb7/SampleWorkFlowTwoPassOptimized/H3_Turbo_2Pass_ErosMax_b7_simple_v7.json
     source: https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/tree/main/SampleWorkFlowTwoPassOptimized
     note: R2V at low resolution, learned latent upscale, then a refine pass. LokkenJP's Eros beta7 fix1 HQ.
     group: lokken
@@ -50,7 +52,7 @@ workflows:
   - id: eros_2pass_advanced
     title: Eros beta7 two-pass (advanced, RefMods)
     filename: H3 Turbo 2-Pass Eros b7 (advanced, refmods).json
-    url: https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/resolve/main/SampleWorkFlowTwoPassOptimized/H3_Turbo_2Pass_ErosMax_b7_advanced_refmods_v9.json
+    url: https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/resolve/b3c2377e0fd118778fc2c655c1cc3a6c1aa84eb7/SampleWorkFlowTwoPassOptimized/H3_Turbo_2Pass_ErosMax_b7_advanced_refmods_v9.json
     source: https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/tree/main/SampleWorkFlowTwoPassOptimized
     note: The simple workflow plus saved reference mods, continuation and RTX frame generation.
     group: lokken

@@ -138,7 +138,8 @@ def _download(mid: str, entry: dict[str, Any], prog: _Progress, retries: int) ->
     work = DOWNLOAD_DIR / mid
     total = None
     try:
-        total = get_hf_file_metadata(hf_hub_url(entry["hf"], entry["path"]), token=token).size
+        total = get_hf_file_metadata(hf_hub_url(entry["hf"], entry["path"], revision=entry.get("revision")),
+                                     token=token).size
     except Exception as exc:  # metadata is only for the progress bar
         log.warning("metadata for %s failed: %s", mid, exc)
     prog.set(mid, state="downloading", done=0, total=total, error=None)
@@ -155,7 +156,7 @@ def _download(mid: str, entry: dict[str, Any], prog: _Progress, retries: int) ->
         last_exc: Exception | None = None
         for attempt in range(1, retries + 1):
             try:
-                got = Path(hf_hub_download(repo_id=entry["hf"], filename=entry["path"],
+                got = Path(hf_hub_download(repo_id=entry["hf"], filename=entry["path"], revision=entry.get("revision"),
                                            local_dir=work, token=token))
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(got, dest)

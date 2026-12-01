@@ -27,8 +27,8 @@ stays available on 8188.
 
 5. **First boot.** Open port 7860. Studio is up within seconds and shows download progress. You
    can queue jobs right away; they start once their models are on disk. **PRISM** (Singularity v2 x
-   Eros Max, an R2V checkpoint) downloads first, so Reference mode on PRISM is ready before the stock
-   models finish.
+   Eros Max) downloads first and works in every mode, so you can render on it before the stock models
+   finish.
 6. **Restarting a stopped pod that RunPod migrates.** The new pod can start before RunPod has finished
    copying your old `/workspace` over. Studio checks for that before downloading anything: if the
    models aren't on the volume yet, it watches for a short while, and while files keep arriving it

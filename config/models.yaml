@@ -9,6 +9,7 @@
 #           tap Get models in System -> ComfyUI workflows
 # used_by: which generation families need the file (fl2v = T2V/I2V, ref2v = R2V)
 # priority: higher starts downloading first (default 0); then smaller files first.
+# revision: a Hugging Face commit to download from (default: main), for repos that move files.
 # role: turbo marks a turbo LoRA. A family only waits for the turbo LoRA its
 #       recipe uses, so a new one downloading never blocks the others.
 
@@ -102,13 +103,14 @@ models:
     min_mb: 1000
 
   prism_int8:
-    # Singularity v2 x 10Eros Max PRISM (R2V merge, INT8; part of it is Eros beta7's 8-step turbo).
+    # Singularity v2 x 10Eros Max PRISM (a merge of two Ref2VA finetunes, INT8; part of it is Eros beta7's
+    # 8-step turbo). Used for every mode.
     # The same file as civitai.red/models/3019421 (version 3428119), SHA-256 a8023aa1...
     file: diffusion_models/Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors
     hf: OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM
     path: Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors
     group: core
-    priority: 10         # downloads first, so R2V on PRISM is ready before the stock models
+    priority: 10         # downloads first, so PRISM is ready before the stock models
     used_by: []
     min_mb: 18000
 
@@ -127,6 +129,7 @@ models:
     # Eros Max beta7 fix1, LokkenJP's activation-learned W6A8/INT8 HQ (PDD heads baked in)
     file: diffusion_models/10Eros_Max_h3_8stepTURBO_beta7_fix1_activation_learned_HQ.safetensors
     hf: LokkenJP/TenEros_Max_optimized_learned
+    revision: b3c2377e0fd118778fc2c655c1cc3a6c1aa84eb7   # pinned: the repo is reorganised often (this file now lives under Older_ErosMax/)
     path: 10Eros_Max_h3_8stepTURBO_beta7_fix1_activation_learned_HQ.safetensors
     group: lokken
     used_by: []
@@ -152,8 +155,10 @@ models:
 # diffusion model; any other entry replaces it for every family it lists.
 checkpoints:
   prism:
-    label: PRISM (Singularity v2 x Eros Max, R2V)
+    label: PRISM (Singularity v2 x Eros Max)
     files:
+      # Built from two Ref2VA finetunes, but it also works for T2V/I2V, so it's offered for every mode.
+      fl2v: prism_int8
       ref2v: prism_int8
   stock:
     label: Stock H3 (INT8 ConvRot)

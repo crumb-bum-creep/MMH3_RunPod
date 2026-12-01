@@ -876,3 +876,13 @@ def test_continuation_cuts_the_tail_and_frames_for_continue_and_loop(workspace):
     assert not media.probe(paths.INPUT / mute["video"])["has_audio"]
     with pytest.raises(library.LibraryError):
         library.continuation(r["last_frame"], "input")  # a picture can't be continued
+
+
+def test_prism_is_offered_for_every_mode_and_downloads_first(workspace):
+    from studio import provision
+
+    assert loras.checkpoint_file("prism", "fl2v") == loras.checkpoint_file("prism", "ref2v")
+    assert loras.checkpoint_file("prism", "fl2v").endswith("PRISM_int8.safetensors")
+    core = [(mid, e) for mid, e in provision.manifest()["models"].items() if e.get("group", "core") == "core"]
+    core.sort(key=lambda t: (-float(t[1].get("priority", 0)), float(t[1].get("min_mb", 0))))
+    assert core[0][0] == "prism_int8"

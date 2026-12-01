@@ -17,8 +17,8 @@
   *From its last frame* (Image mode, as before) or *Carry on the motion*: Reference mode with the clip's
   last N seconds as `<Video 1>` (sound optional) and its last frame as `<Picture 1>`. *Loop back to the
   start* adds its first frame as the end anchor, so the new clip leads straight back into the original.
-- **PRISM is the first model a new pod downloads**: Singularity v2 x 10Eros Max PRISM (R2V, INT8), from
-  Hugging Face, the same file as its CivitAI page. It's in the base-model picker for Reference mode.
+- **PRISM is the first model a new pod downloads**: Singularity v2 x 10Eros Max PRISM (INT8), from Hugging
+  Face, the same file as its CivitAI page. It's in the base-model picker for Text, Image and Reference.
 - **Eros beta5 is no longer offered** (no Download button, no `MMH3_DOWNLOAD_EROS`). A volume that already
   has it still lists it.
 - **The image-editing workflows and their image VAE are dropped.** Copies already installed in ComfyUI
@@ -27,6 +27,8 @@
   returns to the same results, search and toggles, and so does reopening the browser.
 - Fixed: CI's workflow check counted rgthree's editor-only nodes as missing, which blocked the 2.6.x image
   builds. They're now treated like ComfyUI's own notes and reroutes.
+- The Eros two-pass workflows and their model are pinned to the LokkenJP repo commit they were checked
+  against (`revision:` in models.yaml): the author has since moved those files under `Older_ErosMax/`.
 
 ## 2.6.2
 
