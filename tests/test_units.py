@@ -886,3 +886,25 @@ def test_prism_is_offered_for_every_mode_and_downloads_first(workspace):
     core = [(mid, e) for mid, e in provision.manifest()["models"].items() if e.get("group", "core") == "core"]
     core.sort(key=lambda t: (-float(t[1].get("priority", 0)), float(t[1].get("min_mb", 0))))
     assert core[0][0] == "prism_int8"
+
+
+def test_sage_probe_is_redone_for_a_new_image_and_skipped_without_the_package(workspace, monkeypatch):
+    import importlib.util
+
+    from studio import __version__, supervisor
+
+    monkeypatch.setattr(supervisor.memory, "gpu", lambda: {"name": "RTX TEST"})
+    util.write_json(supervisor.SAGE_FILE, {"gpu": "RTX TEST", "ok": True})  # an old image's answer
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda n, *a: None if n == "sageattention" else real(n, *a))
+    assert supervisor.sage_ok({}) is False  # not installed: never pass --use-sage-attention
+    monkeypatch.setattr(importlib.util, "find_spec", lambda n, *a: object() if n == "sageattention" else real(n, *a))
+    calls = []
+
+    class Done:
+        returncode, stdout, stderr = 0, "ok sm90", ""
+
+    monkeypatch.setattr(supervisor.subprocess, "run", lambda *a, **k: calls.append(1) or Done())
+    assert supervisor.sage_ok({}) is True and calls == [1]  # cached for another image: probed again
+    assert supervisor.sage_ok({}) is True and calls == [1]  # cached for this image: reused
+    assert util.read_json(supervisor.SAGE_FILE)["image"] == __version__

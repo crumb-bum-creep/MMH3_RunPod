@@ -53,9 +53,19 @@ def sage_ok(cfg: dict[str, Any]) -> bool:
     mode = str(cfg.get("sage_attention", "auto")).lower()
     if mode in ("false", "off", "no"):
         return False
+    import importlib.util
+
+    from . import __version__
+
+    if importlib.util.find_spec("sageattention") is None:
+        # ComfyUI exits at start with --use-sage-attention when the package is missing, so never pass it
+        # then, whatever an earlier image's probe said.
+        log.info("SageAttention isn't installed in this image; ComfyUI runs without it")
+        return False
     gpu = memory.gpu().get("name", "")
     cached = util.read_json(SAGE_FILE, {}) or {}
-    if cached.get("gpu") == gpu and "ok" in cached:
+    # The answer is per GPU *and* per image: a new image can bring another ComfyUI, torch or SageAttention.
+    if cached.get("gpu") == gpu and cached.get("image") == __version__ and "ok" in cached:
         return bool(cached["ok"])
     try:
         out = subprocess.run([PY, "-c", SAGE_PROBE], capture_output=True, text=True, timeout=180)
@@ -63,7 +73,7 @@ def sage_ok(cfg: dict[str, Any]) -> bool:
         detail = (out.stdout + out.stderr).strip()[-300:]
     except (OSError, subprocess.SubprocessError) as exc:
         ok, detail = False, str(exc)
-    util.write_json(SAGE_FILE, {"gpu": gpu, "ok": ok, "detail": detail, "checked": time.time()})
+    util.write_json(SAGE_FILE, {"gpu": gpu, "image": __version__, "ok": ok, "detail": detail, "checked": time.time()})
     log.info("SageAttention probe on %s: %s (%s)", gpu or "unknown GPU", "on" if ok else "off", detail)
     return ok
 
