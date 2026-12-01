@@ -15,7 +15,7 @@ from typing import Any
 
 from aiohttp import web
 
-from . import __version__, bootgate, civitai, graph, library, loras, memory, paths, prompting, provision, recipes, sources, subjects, util, workflows
+from . import __version__, batches, bootgate, civitai, graph, library, loras, memory, paths, prompting, provision, recipes, sources, subjects, util, workflows
 from .comfy import Comfy, ComfyError
 from .jobs import JobError, Runner
 
@@ -24,7 +24,7 @@ MAX_UPLOAD = 4 * 1024 ** 3
 SETTABLE = {
     "memory.unload_on_family_switch": bool, "memory.trim_after_job_above": float,
     "memory.idle_unload_above": float, "output.crf": int, "output.delete_silent_twin": bool,
-    "prompting.model": str, "prompting.reasoning_effort": str, "eros_enabled": bool, "lokken_enabled": bool,
+    "prompting.model": str, "prompting.reasoning_effort": str, "lokken_enabled": bool,
     "civitai.domain": str, "preview.animated": bool,
 }
 LOG_FILES = {"comfyui": "comfyui.log", "studio": "studio.log", "provision": "provision.log",
@@ -66,7 +66,7 @@ async def errors_mw(request: web.Request, handler):
     except web.HTTPException:
         raise
     except (JobError, library.LibraryError, recipes.RecipeError, graph.GraphError, prompting.PromptError,
-            subjects.SubjectError) as exc:
+            subjects.SubjectError, batches.BatchError) as exc:
         return bad(str(exc))
     except (ComfyError, civitai.CivitaiError) as exc:
         return bad(str(exc), 502)
@@ -259,6 +259,14 @@ async def output_continue(request: web.Request) -> web.Response:
     return ok({"start_image": await asyncio.to_thread(library.continue_frame, rel)})
 
 
+async def clip_continuation(request: web.Request) -> web.Response:
+    """Material to continue (or loop) a clip in Reference mode: last N s, last frame, first frame."""
+    b = await request.json()
+    return ok(await asyncio.to_thread(library.continuation, str(b.get("file") or ""),
+                                      "input" if b.get("source") == "input" else "output",
+                                      float(b.get("seconds") or 2), b.get("sound", True) is not False, bool(b.get("loop"))))
+
+
 async def output_to_input(request: web.Request) -> web.Response:
     rel = (await request.json())["file"]
     return ok({"file": await asyncio.to_thread(library.output_as_input, rel)})
@@ -384,6 +392,72 @@ async def subjects_rewrite(request: web.Request) -> web.Response:
 
 async def ref_tags(request: web.Request) -> web.Response:
     return ok({"tags": graph.reference_tags((await request.json()).get("refs") or [])})
+
+
+# ---------------------------------------------------------------------- batches
+
+async def batches_list(request: web.Request) -> web.Response:
+    return ok(await asyncio.to_thread(batches.listing))
+
+
+async def batches_import(request: web.Request) -> web.Response:
+    """Multipart upload of one or more .mmh3batch.zip files, streamed to disk, then imported."""
+    reader = await request.multipart()
+    tmpdir = paths.DATA / ".uploading"
+    tmpdir.mkdir(parents=True, exist_ok=True)
+    imported, errors = [], []
+    while True:
+        part = await reader.next()
+        if part is None:
+            break
+        if not part.filename:
+            continue
+        fd, tmp = tempfile.mkstemp(dir=tmpdir, suffix=".zip")
+        size, too_big = 0, False
+        with os.fdopen(fd, "wb") as f:
+            while chunk := await part.read_chunk(1 << 20):
+                size += len(chunk)
+                if size > MAX_UPLOAD:
+                    too_big = True
+                    break
+                f.write(chunk)
+        try:
+            if too_big:
+                errors.append({"file": part.filename, "error": "file too large"})
+                continue
+            imported.append(await asyncio.to_thread(batches.import_zip, Path(tmp), part.filename))
+        except batches.BatchError as exc:
+            errors.append({"file": part.filename, "error": str(exc)})
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    if not imported and not errors:
+        return bad("no file received")
+    return ok({"imported": imported, "errors": errors})
+
+
+async def batches_import_inbox(request: web.Request) -> web.Response:
+    body = await request.json()
+    return ok({"imported": [await asyncio.to_thread(batches.import_inbox, str(body.get("name") or ""))], "errors": []})
+
+
+async def batch_get(request: web.Request) -> web.Response:
+    return ok(await asyncio.to_thread(batches.detail, request.match_info["id"]))
+
+
+async def batch_check(request: web.Request) -> web.Response:
+    c = await asyncio.to_thread(batches.check, request.match_info["id"], await request.json())
+    return ok({"options": c["options"], "notes": c["notes"],
+               "items": [{k: v for k, v in i.items() if k != "_form"} for i in c["items"]]})
+
+
+async def batch_queue(request: web.Request) -> web.Response:
+    result = batches.queue(request.match_info["id"], request.app["runner"], await request.json())
+    return ok(result)
+
+
+async def batch_delete(request: web.Request) -> web.Response:
+    batches.delete(request.match_info["id"])
+    return ok()
 
 
 # ---------------------------------------------------------------------- loras
@@ -584,8 +658,6 @@ async def system_settings(request: web.Request) -> web.Response:
         if key not in SETTABLE:
             return bad(f"{key} can't be changed here")
         util.save_setting(key, SETTABLE[key](value))
-    if body.get("eros_enabled"):
-        _spawn_provision(["core", "eros"])
     if body.get("lokken_enabled"):
         _spawn_provision(["core", "lokken"])
     return ok()
@@ -617,7 +689,7 @@ async def system_action(request: web.Request) -> web.Response:
         (paths.STATE / "restart_comfy.request").touch()
         runner.resident = None
     elif action == "provision":
-        _spawn_provision([g for g in (body.get("groups") or ["core"]) if g in ("core", "eros", "lokken")])
+        _spawn_provision([g for g in (body.get("groups") or ["core"]) if g in ("core", "lokken")])
     elif action == "gate-skip":
         bootgate.skip()
     elif action == "key":
@@ -721,6 +793,7 @@ def make_app() -> web.Application:
     r.add_get("/api/outputs/reuse", output_reuse)
     r.add_post("/api/outputs/continue", output_continue)
     r.add_post("/api/outputs/to-input", output_to_input)
+    r.add_post("/api/clips/continuation", clip_continuation)
     r.add_get("/media/output/{path:.+}", serve_output)
     r.add_get("/media/output-thumb/{path:.+}", serve_output_thumb)
     r.add_get("/api/assets", assets)
@@ -738,6 +811,13 @@ def make_app() -> web.Application:
     r.add_delete("/api/subjects/{id}", subject_delete)
     r.add_post("/api/subjects/compose", subjects_compose)
     r.add_post("/api/subjects/rewrite", subjects_rewrite)
+    r.add_get("/api/batches", batches_list)
+    r.add_post("/api/batches/import", batches_import)
+    r.add_post("/api/batches/import-inbox", batches_import_inbox)
+    r.add_get("/api/batches/{id}", batch_get)
+    r.add_post("/api/batches/{id}/check", batch_check)
+    r.add_post("/api/batches/{id}/queue", batch_queue)
+    r.add_delete("/api/batches/{id}", batch_delete)
     r.add_get("/api/loras", lora_list)
     r.add_post("/api/loras", lora_upsert)
     r.add_delete("/api/loras/{key}", lora_delete)

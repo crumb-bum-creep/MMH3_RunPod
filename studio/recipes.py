@@ -211,6 +211,23 @@ def resolve(mode: str, recipe_id: str | None = None, overrides: dict[str, Any] |
     return r
 
 
+def inline(mode: str, values: dict[str, Any], label: str | None = None) -> dict[str, Any]:
+    """A recipe that lives on the job, not in recipes.yaml (a batch's custom recipe): the values
+    validated like any recipe, shaped like resolve()'s result with id "inline"."""
+    fam = family_for(mode)
+    if not isinstance(values, dict):
+        raise RecipeError("an inline recipe needs its values")
+    r = {k: copy.deepcopy(v) for k, v in values.items() if k in RECIPE_FIELDS and k not in ("label", "note")}
+    if r.get("lora") in ("", "none"):
+        r["lora"] = None
+    for key, off in (("shift", ("off", "default", None, False, "")), ("extend", ("off", None, False, {}, ""))):
+        if key in r and r[key] in off:
+            r.pop(key)
+    r.update(id="inline", family=fam, label=str(label or values.get("label") or "Custom")[:40], overridden=[])
+    validate(r)
+    return r
+
+
 def validate(r: dict[str, Any]) -> None:
     if r.get("lora") is not None and r["lora"] not in turbo_models(r["family"]):
         raise RecipeError(f"unknown turbo LoRA '{r['lora']}' for this mode")

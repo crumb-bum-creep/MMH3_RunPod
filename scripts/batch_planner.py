@@ -1,0 +1,2009 @@
+"""MMH3 Batch Planner: plan MiniMax H3 prompt batches on your own computer, render them later on the pod.
+
+    python scripts/batch_planner.py         (Python 3.9+, nothing to install; copy it anywhere)
+
+Opens a page in your browser. Make a batch, add prompts (Text / Image / Reference),
+attach their frames and references, set each one's aspect, length and recipe, and
+either write the prompt now (Draft and Tweak ask OpenRouter exactly the way Studio
+does) or leave an idea for Studio to draft on the pod. Export the batch as one
+.mmh3batch.zip and import it into Studio on the GPU pod.
+
+Model (base checkpoint), megapixels and LoRAs are picked on the pod at import time.
+Length is fixed by the batch. Aspect and recipe travel with the batch and can be
+overridden on the pod.
+
+Everything lives in mmh3_planner_data/ next to this file (one folder per batch,
+in the same layout as the exported zip). Your OpenRouter key comes from
+OPENROUTER_API_KEY or is pasted into the page once and stored there.
+
+Options: --port 7879   --data <folder>   --no-browser
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+import webbrowser
+import zipfile
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+APP = "mmh3-batch-planner"
+APP_VERSION = "1.0"
+FORMAT = "mmh3-batch"
+FORMAT_VERSION = 1
+DATA = Path(__file__).resolve().parent / "mmh3_planner_data"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+DEFAULT_MODEL = "google/gemini-3-flash-preview"
+
+# Studio's rules (studio/graph.py, studio/media.py, studio/recipes.py, studio/jobs.py).
+FPS = 24
+ASPECTS = {"9:16": (9, 16), "16:9": (16, 9), "1:1": (1, 1), "2:3": (2, 3), "3:2": (3, 2),
+           "3:4": (3, 4), "4:3": (4, 3), "21:9": (21, 9)}
+MAX_REFS = {"image": 9, "video": 3, "audio": 3}
+MODES = ("t2v", "i2v", "r2v")
+FAMILY_OF_MODE = {"t2v": "fl2v", "i2v": "fl2v", "r2v": "ref2v"}
+DURATION = (1.0, 15.0)
+COUNT = (1, 4)
+TUNABLE = ("strength", "steps", "sampler", "scheduler", "shift", "extend", "ref_image_size")
+REF_IMAGE_SIZES = ("max", "match")
+MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".bmp": "image/bmp",
+        ".mp4": "video/mp4", ".mov": "video/quicktime", ".mkv": "video/x-matroska", ".webm": "video/webm",
+        ".m4v": "video/x-m4v", ".avi": "video/x-msvideo",
+        ".wav": "audio/wav", ".mp3": "audio/mpeg", ".flac": "audio/flac", ".m4a": "audio/mp4", ".aac": "audio/aac",
+        ".ogg": "audio/ogg"}
+KIND_OF_EXT = {e: m.split("/")[0] for e, m in MIME.items()}
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+ASSET_RE = re.compile(r"^a_[0-9a-f]{12}$")
+TAG_RE = re.compile(r"<(Picture|Video|Audio) (\d+)>")
+_lock = threading.RLock()
+
+
+class PlanError(ValueError):
+    pass
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ----------------------------------------------------------------------------- storage
+
+def _read(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _write(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def settings() -> dict:
+    s = _read(DATA / "settings.json", {}) or {}
+    s.setdefault("model", DEFAULT_MODEL)
+    s.setdefault("reasoning_effort", "medium")
+    s.setdefault("draft_megapixels", 0.7)
+    return s
+
+
+def api_key() -> str:
+    return (os.environ.get("OPENROUTER_API_KEY") or settings().get("key") or "").strip()
+
+
+def batches_root() -> Path:
+    return DATA / "batches"
+
+
+def batch_dir(bid: str) -> Path:
+    if not ID_RE.match(str(bid or "")):
+        raise PlanError("bad batch id")
+    return batches_root() / bid
+
+
+def load_batch(bid: str) -> dict:
+    b = _read(batch_dir(bid) / "batch.json", None)
+    if not isinstance(b, dict):
+        raise PlanError("batch not found")
+    b.setdefault("assets", {})
+    b.setdefault("items", [])
+    return b
+
+
+def save_batch(b: dict) -> None:
+    b["updated"] = now_iso()
+    _write(batch_dir(b["id"]) / "batch.json", b)
+
+
+def list_batches() -> list[dict]:
+    out = []
+    root = batches_root()
+    if not root.is_dir():
+        return out
+    for d in root.iterdir():
+        b = _read(d / "batch.json", None)
+        if not isinstance(b, dict) or not ID_RE.match(str(b.get("id", ""))):
+            continue
+        items = b.get("items") or []
+        issues = validate(b, d)
+        out.append({"id": b["id"], "name": b.get("name") or "Untitled", "updated": b.get("updated") or "",
+                    "items": len(items), "enabled": sum(1 for i in items if i.get("enabled", True)),
+                    "errors": sum(1 for x in issues if x["level"] == "error" and _enabled(b, x.get("item"))),
+                    "seconds": round(sum(clip_seconds(i) * (int(i.get("count") or 1))
+                                         for i in items if i.get("enabled", True)), 1)})
+    out.sort(key=lambda x: x["updated"], reverse=True)
+    return out
+
+
+def _enabled(b: dict, item_id) -> bool:
+    if not item_id:
+        return True
+    return any(i.get("id") == item_id and i.get("enabled", True) for i in b.get("items") or [])
+
+
+def new_batch(name: str) -> dict:
+    with _lock:
+        b = {"format": FORMAT, "version": FORMAT_VERSION, "id": "b_" + uuid.uuid4().hex[:10],
+             "name": str(name or "").strip()[:80] or "New batch", "notes": "", "created": now_iso(),
+             "assets": {}, "items": []}
+        save_batch(b)
+        return b
+
+
+def delete_batch(bid: str) -> None:
+    with _lock:
+        shutil.rmtree(batch_dir(bid), ignore_errors=True)
+
+
+def duplicate_batch(bid: str) -> dict:
+    with _lock:
+        b = load_batch(bid)
+        nb = copy.deepcopy(b)
+        nb["id"] = "b_" + uuid.uuid4().hex[:10]
+        nb["name"] = (b.get("name") or "Batch") + " (copy)"
+        nb["created"] = now_iso()
+        for it in nb["items"]:
+            it["id"] = "p_" + uuid.uuid4().hex[:8]
+        shutil.copytree(batch_dir(bid) / "assets", batch_dir(nb["id"]) / "assets", dirs_exist_ok=True)
+        if (batch_dir(bid) / ".cache").is_dir():
+            shutil.copytree(batch_dir(bid) / ".cache", batch_dir(nb["id"]) / ".cache", dirs_exist_ok=True)
+        save_batch(nb)
+        return nb
+
+
+# ----------------------------------------------------------------------------- MiniMax H3 format
+# The same rules Studio uses on the pod (studio/graph.py, studio/prompting.py).
+
+def frame_count(seconds: float) -> int:
+    n = max(5, round(seconds * FPS))
+    return n + (5 - n % 17) % 17
+
+
+def clip_seconds(job: dict) -> float:
+    return frame_count(float(job.get("duration", 5))) / FPS
+
+
+def resolution(aspect: str, megapixels: float, multiple: int = 32) -> tuple[int, int]:
+    w, h = ASPECTS.get(aspect, (9, 16))
+    scale = math.sqrt(megapixels * 1024 * 1024 / (w * h))
+    return round(w * scale / multiple) * multiple, round(h * scale / multiple) * multiple
+
+
+def keyframe_task(job: dict) -> str | None:
+    if job.get("mode") != "i2v":
+        return None
+    start, end = bool(job.get("start_image")), bool(job.get("end_image"))
+    return "fl2v" if start and end else "l2v" if end else "i2v"
+
+
+def alignment_line(job: dict, last_shot="1") -> str:
+    task, secs = keyframe_task(job), f"{clip_seconds(job):.2f}"
+    if task == "i2v":
+        return "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+    if task == "fl2v":
+        return ("How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the "
+                f"0.00-second mark of the target video; Picture 2 (from Shot {last_shot}) aligns with the "
+                f"{secs}-second mark of the target video.")
+    if task == "l2v":
+        return ("How the reference pictures align with the target video — <Picture 1> (from [Shot "
+                f"{last_shot}]) aligns with the {secs}-second mark of the target video.")
+    return ""
+
+
+_ALIGN = re.compile(r"\A\s*(?:For the target video, at 0\.00 seconds|How the reference pictures align)[^\n]*\n*", re.IGNORECASE)
+_SHOT = re.compile(r"\[Shot (\d+)\]", re.IGNORECASE)
+
+
+def align_keyframes(job: dict, prompt: str) -> str:
+    """Image mode: put the right alignment line (shots, seconds) at the top of a structured prompt."""
+    text = str(prompt or "")
+    if not keyframe_task(job):
+        return text
+    had = bool(_ALIGN.match(text))
+    body = _ALIGN.sub("", text, count=1).lstrip()
+    if not had and "integrated_multimodal_description:" not in body:
+        return text
+    shots = [int(n) for n in _SHOT.findall(body)]
+    return f"{alignment_line(job, max(shots) if shots else 1)}\n\n{body}"
+
+
+def format_block(job: dict) -> str:
+    width, height = resolution(job.get("aspect", "9:16"), float(job.get("megapixels", 0.7)))
+    orient = "portrait" if height > width else "landscape" if width > height else "square"
+    lines = [f"duration: {clip_seconds(job):.2f} seconds",
+             f"frame: {width} x {height} ({job.get('aspect', '9:16')}, {orient})"]
+    task = keyframe_task(job)
+    if task == "i2v":
+        lines.append("alignment line (your first line, verbatim): " + alignment_line(job))
+    elif task:
+        lines.append("alignment line (your first line; N = the number of your final shot): " + alignment_line(job, "N"))
+    return "TARGET FORMAT:\n" + "\n".join(lines)
+
+
+def reference_tags(refs: list[dict]) -> list[str]:
+    """MiniMax's tags: pictures and videos numbered within their kind; <Audio N> runs across
+    video soundtracks first, then standalone audio."""
+    tags, pic, vid, audio = [""] * len(refs), 0, 0, 0
+    for i, r in enumerate(refs):
+        if r.get("kind") == "image":
+            pic += 1
+            tags[i] = f"<Picture {pic}>"
+    for i, r in enumerate(refs):
+        if r.get("kind") == "video":
+            vid += 1
+            tags[i] = f"<Video {vid}>"
+            if r.get("use_soundtrack", True):
+                audio += 1
+                tags[i] += f" <Audio {audio}>"
+    for i, r in enumerate(refs):
+        if r.get("kind") == "audio":
+            audio += 1
+            tags[i] = f"<Audio {audio}>"
+    return tags
+
+
+# ----------------------------------------------------------------------------- recipes
+
+def recipe_catalog() -> dict:
+    """Per family: default, compare, av_recipe, and the image's recipes in order (what Studio ships)."""
+    out = {}
+    for fam, spec in RECIPES.items():
+        out[fam] = {"default": spec.get("default"), "compare": spec.get("compare") or [],
+                    "av_recipe": spec.get("av_recipe"),
+                    "recipes": [{"id": rid, **r} for rid, r in (spec.get("recipes") or {}).items()],
+                    "turbo": {mid: t["label"] for mid, t in TURBO.items() if fam in t.get("used_by", [])}}
+    return out
+
+
+def check_recipe(r: dict, family: str) -> dict:
+    """Port of studio.recipes.validate: returns the cleaned values, raises PlanError."""
+    r = copy.deepcopy(r)
+    if r.get("lora") in ("", "none"):
+        r["lora"] = None
+    if r.get("lora") is not None and (r["lora"] not in TURBO or family not in TURBO[r["lora"]].get("used_by", [])):
+        raise PlanError(f"unknown turbo LoRA '{r['lora']}' for this mode")
+    try:
+        r["strength"] = float(r.get("strength", 1.0))
+        r["steps"] = int(r.get("steps", 8))
+    except (TypeError, ValueError):
+        raise PlanError("strength/steps must be numbers") from None
+    if not 0.0 <= r["strength"] <= 2.0:
+        raise PlanError("turbo strength must be between 0 and 2")
+    if not 1 <= r["steps"] <= 60:
+        raise PlanError("steps must be between 1 and 60")
+    r["sampler"] = str(r.get("sampler") or "euler").strip()
+    r["scheduler"] = str(r.get("scheduler") or "simple").strip()
+    if r.get("shift") in (None, "", "off", "default", False):
+        r.pop("shift", None)
+    else:
+        s = r["shift"]
+        if not (isinstance(s, (list, tuple)) and len(s) == 2):
+            raise PlanError("shift must be [video, audio]")
+        try:
+            r["shift"] = [float(s[0]), float(s[1])]
+        except (TypeError, ValueError):
+            raise PlanError("shift values must be numbers") from None
+        if not all(0.01 <= v <= 100 for v in r["shift"]):
+            raise PlanError("shift values must be between 0.01 and 100")
+    if r.get("extend") in (None, "", "off", False, {}):
+        r.pop("extend", None)
+    else:
+        e = r["extend"]
+        if not isinstance(e, dict):
+            raise PlanError("extend must be a mapping")
+        try:
+            r["extend"] = {"steps": int(e.get("steps", 2)), "start": float(e.get("start", 0.8)),
+                           "end": float(e.get("end", 0.0)), "spacing": str(e.get("spacing") or "linear")}
+        except (TypeError, ValueError):
+            raise PlanError("extend values must be numbers") from None
+    if family == "ref2v":
+        r["ref_image_size"] = str(r.get("ref_image_size") or "max")
+        if r["ref_image_size"] not in REF_IMAGE_SIZES:
+            raise PlanError(f"ref_image_size must be one of {REF_IMAGE_SIZES}")
+    else:
+        r.pop("ref_image_size", None)
+    keep = ("lora", "strength", "steps", "sampler", "scheduler", "shift", "extend", "ref_image_size")
+    return {k: r[k] for k in keep if k in r}
+
+
+def normalize_recipe(raw, family: str) -> dict:
+    """{id, family, label, values, overrides[, error]}. id: None = the pod's default (and, for R2V with
+    video/audio references, the pod's audio/video recipe); a built-in id; 'custom' (values defined here);
+    or any other id = one of your own recipes on the pod, resolved there by id."""
+    raw = raw if isinstance(raw, dict) else {}
+    rid = raw.get("id")
+    if raw.get("family") not in (None, family) or rid in (None, "", "default"):
+        return {"id": None, "family": family, "label": "Pod default", "values": None, "overrides": {}}
+    builtins = (RECIPES.get(family) or {}).get("recipes") or {}
+    out = {"id": str(rid)[:64], "family": family, "overrides": {}}
+    try:
+        if rid == "custom":
+            out["label"] = str(raw.get("label") or "Custom").strip()[:40] or "Custom"
+            out["values"] = check_recipe(raw.get("values") or {}, family)
+        elif rid in builtins:
+            base = builtins[rid]
+            out["label"] = base.get("label") or rid
+            ov = {k: v for k, v in (raw.get("overrides") or {}).items() if k in TUNABLE and v not in (None, "")}
+            merged = {**{k: v for k, v in base.items() if k not in ("label", "note")}}
+            for k, v in ov.items():
+                if k == "shift" and v in ("off", "default", False):
+                    merged.pop("shift", None)
+                elif k == "extend" and v in ("off", False, {}):
+                    merged.pop("extend", None)
+                else:
+                    merged[k] = v
+            out["values"] = check_recipe(merged, family)
+            out["overrides"] = {k: (out["values"].get(k, "off") if k in ("shift", "extend") else out["values"].get(k))
+                                for k in ov}
+        else:  # one of your own recipes on the pod
+            out["label"] = str(raw.get("label") or rid).strip()[:40]
+            out["values"] = check_recipe(raw["values"], family) if raw.get("values") else None
+            out["overrides"] = {k: v for k, v in (raw.get("overrides") or {}).items() if k in TUNABLE}
+    except PlanError as e:
+        out.setdefault("label", str(raw.get("label") or rid))
+        out["values"] = raw.get("values")
+        out["overrides"] = raw.get("overrides") or {}
+        out["error"] = str(e)
+    return out
+
+
+# ----------------------------------------------------------------------------- items
+
+def _num(v, default, lo, hi, cast=float):
+    try:
+        x = cast(v)
+    except (TypeError, ValueError):
+        x = default
+    return min(hi, max(lo, x))
+
+
+def normalize_item(raw: dict) -> dict:
+    """The canonical item. Frames and references are kept even when the mode doesn't use them,
+    so switching mode back and forth while planning loses nothing; export strips them."""
+    raw = raw if isinstance(raw, dict) else {}
+    mode = raw.get("mode") if raw.get("mode") in MODES else "t2v"
+    seed = raw.get("seed")
+    try:
+        seed = int(seed) if seed not in (None, "", "random") else None
+        if seed is not None and not 0 <= seed < 2 ** 63:
+            seed = None
+    except (TypeError, ValueError):
+        seed = None
+    refs = []
+    for r in raw.get("refs") or []:
+        if isinstance(r, dict) and ASSET_RE.match(str(r.get("asset", ""))) and r.get("kind") in MAX_REFS:
+            ref = {"asset": r["asset"], "kind": r["kind"]}
+            if r["kind"] == "video":
+                ref["use_soundtrack"] = bool(r.get("use_soundtrack", True))
+            refs.append(ref)
+    frame = lambda k: raw.get(k) if ASSET_RE.match(str(raw.get(k) or "")) else None  # noqa: E731
+    dw = raw.get("drafted_with")
+    return {
+        "id": raw["id"] if ID_RE.match(str(raw.get("id", ""))) else "p_" + uuid.uuid4().hex[:8],
+        "title": str(raw.get("title") or "").strip()[:120],
+        "enabled": bool(raw.get("enabled", True)),
+        "mode": mode,
+        "prompt_mode": "auto" if raw.get("prompt_mode") == "auto" else "final",
+        "idea": str(raw.get("idea") or ""),
+        "prompt": str(raw.get("prompt") or ""),
+        "aspect": raw.get("aspect") if raw.get("aspect") in ASPECTS else "9:16",
+        "duration": round(_num(raw.get("duration"), 5.0, *DURATION) * 2) / 2,
+        "seed": seed,
+        "count": _num(raw.get("count"), 1, *COUNT, cast=int),
+        "compare": bool(raw.get("compare", False)),
+        "recipe": normalize_recipe(raw.get("recipe"), FAMILY_OF_MODE[mode]),
+        "start_image": frame("start_image"),
+        "end_image": frame("end_image"),
+        "refs": refs,
+        "drafted_with": dw if isinstance(dw, dict) else None,
+        "notes": str(raw.get("notes") or ""),
+    }
+
+
+def strict_item(item: dict) -> dict:
+    """What goes in an exported batch: only the fields the item's mode uses."""
+    it = normalize_item(item)
+    if it["mode"] != "i2v":
+        it["start_image"] = it["end_image"] = None
+    if it["mode"] != "r2v":
+        it["refs"] = []
+    if it["prompt_mode"] == "final" and it["mode"] == "i2v":
+        it["prompt"] = align_keyframes(it, it["prompt"])
+    it["frames"] = frame_count(it["duration"])
+    it["clip_seconds"] = round(clip_seconds(it), 3)
+    return it
+
+
+def used_assets(item: dict) -> list[str]:
+    ids = [item.get("start_image"), item.get("end_image")] if item.get("mode") == "i2v" else []
+    if item.get("mode") == "r2v":
+        ids += [r["asset"] for r in item.get("refs") or []]
+    return [a for a in ids if a]
+
+
+# ----------------------------------------------------------------------------- validation
+
+def validate(b: dict, root: Path | None = None) -> list[dict]:
+    """[{level: error|warning, item: id|None, msg}]. Errors on enabled items block export."""
+    issues: list[dict] = []
+    add = lambda level, item, msg: issues.append({"level": level, "item": item, "msg": msg})  # noqa: E731
+    assets = b.get("assets") or {}
+    seen = set()
+    if not b.get("items"):
+        add("warning", None, "The batch has no prompts yet.")
+    for raw in b.get("items") or []:
+        it = normalize_item(raw)
+        iid = it["id"]
+        if iid in seen:
+            add("error", iid, "Two prompts share this id.")
+        seen.add(iid)
+        if it["prompt_mode"] == "final" and not it["prompt"].strip():
+            add("error", iid, "No prompt yet. Draft or write one, or switch to Auto on the pod.")
+        if it["prompt_mode"] == "auto" and not it["idea"].strip():
+            add("error", iid, "Auto on the pod needs an idea.")
+        if it["mode"] == "i2v" and not (it["start_image"] or it["end_image"]):
+            add("error", iid, "Image mode needs a start frame, an end frame, or both.")
+        if it["mode"] == "r2v":
+            if not it["refs"]:
+                add("error", iid, "Reference mode needs at least one reference.")
+            for kind, most in MAX_REFS.items():
+                if sum(r["kind"] == kind for r in it["refs"]) > most:
+                    add("error", iid, f"At most {most} {kind} references.")
+        for aid in used_assets(it):
+            a = assets.get(aid)
+            if not a:
+                add("error", iid, f"Asset {aid} is missing from the batch.")
+                continue
+            if root is not None and not (root / a["file"]).is_file():
+                add("error", iid, f"File for {a.get('name') or aid} is missing on disk.")
+        for key in ("start_image", "end_image"):
+            if it["mode"] == "i2v" and it[key] and (assets.get(it[key]) or {}).get("kind") not in (None, "image"):
+                add("error", iid, "Frames must be images.")
+        for r in it["refs"] if it["mode"] == "r2v" else []:
+            a = assets.get(r["asset"])
+            if a and a.get("kind") != r["kind"]:
+                add("error", iid, f"{a.get('name')} is a {a.get('kind')}, not a {r['kind']}.")
+        rec = it["recipe"]
+        if rec.get("error"):
+            add("error", iid, f"Recipe: {rec['error']}")
+        if rec["id"] not in (None, "custom") and rec["id"] not in (RECIPES.get(FAMILY_OF_MODE[it["mode"]], {}).get("recipes") or {}):
+            add("warning", iid, f"Recipe '{rec['id']}' isn't one of Studio's built-ins; the pod must have it "
+                                + ("(its values here are the fallback)." if rec.get("values") else "or the prompt won't queue."))
+        av = RECIPES.get("ref2v", {}).get("av_recipe")
+        if (it["mode"] == "r2v" and not it["compare"] and rec["id"] not in (None, av) and av
+                and any(r["kind"] in ("video", "audio") for r in it["refs"])):
+            add("warning", iid, "Video/audio reference with a recipe other than the audio/video one "
+                                f"({RECIPES['ref2v']['recipes'].get(av, {}).get('label', av)}); Studio would normally switch.")
+        if it["prompt_mode"] == "final" and it["prompt"].strip():
+            dw = it["drafted_with"] or {}
+            changed = [k for k in ("aspect", "duration") if k in dw and dw[k] != it[k]]
+            if dw.get("mode") and dw["mode"] != it["mode"]:
+                changed.append("mode")
+            if changed:
+                add("warning", iid, f"{' and '.join(changed).capitalize()} changed after the prompt was drafted; "
+                                    "Tweak or redraft so the timing and framing still fit.")
+            if it["mode"] == "r2v":
+                have = {"Picture": 0, "Video": 0, "Audio": 0}
+                for t in reference_tags(it["refs"]):
+                    for kind, n in TAG_RE.findall(t):
+                        have[kind] = max(have[kind], int(n))
+                missing = sorted({f"<{k} {n}>" for k, n in TAG_RE.findall(it["prompt"]) if int(n) > have[k]})
+                if missing:
+                    add("warning", iid, f"The prompt mentions {', '.join(missing)} but there's no such reference.")
+    return issues
+
+
+# ----------------------------------------------------------------------------- assets
+
+def kind_of(name: str) -> str:
+    return KIND_OF_EXT.get(Path(name).suffix.lower(), "other")
+
+
+def add_asset(bid: str, name: str, stream, length: int) -> dict:
+    """Stream an upload into the batch. Assets are content-addressed (a_ + sha256[:12]), so the
+    same file added twice is stored once, and the id is the same in every batch and on the pod."""
+    name = Path(str(name or "file")).name[:150]
+    kind = kind_of(name)
+    if kind == "other":
+        raise PlanError(f"{name}: not a file Studio accepts ({', '.join(sorted(KIND_OF_EXT))})")
+    folder = batch_dir(bid) / "assets"
+    folder.mkdir(parents=True, exist_ok=True)
+    h, size = hashlib.sha256(), 0
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".up-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            left = length
+            while left > 0:
+                chunk = stream.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                left -= len(chunk)
+                size += len(chunk)
+                h.update(chunk)
+                f.write(chunk)
+        if size != length:
+            raise PlanError("upload was cut short")
+        sha = h.hexdigest()
+        aid = "a_" + sha[:12]
+        ext = Path(name).suffix.lower()
+        with _lock:
+            b = load_batch(bid)
+            if aid not in b["assets"]:
+                os.replace(tmp, folder / f"{aid}{ext}")
+                b["assets"][aid] = {"file": f"assets/{aid}{ext}", "kind": kind, "name": name, "sha256": sha,
+                                    "bytes": size, "label": Path(name).stem[:60]}
+                save_batch(b)
+            return {"id": aid, **b["assets"][aid]}
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def save_preview(bid: str, aid: str, data: bytes) -> None:
+    """A ≤1536px JPEG made by the page: what the pod sends OpenRouter for an image."""
+    if not ASSET_RE.match(aid) or not data.startswith(b"\xff\xd8"):
+        raise PlanError("bad preview")
+    p = batch_dir(bid) / ".cache" / f"{aid}.jpg"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+
+
+def delete_asset(bid: str, aid: str) -> None:
+    with _lock:
+        b = load_batch(bid)
+        if any(aid in (i.get("start_image"), i.get("end_image")) or any(r.get("asset") == aid for r in i.get("refs") or [])
+               for i in b["items"]):
+            raise PlanError("a prompt still uses this file")
+        a = b["assets"].pop(aid, None)
+        if a:
+            (batch_dir(bid) / a["file"]).unlink(missing_ok=True)
+            (batch_dir(bid) / ".cache" / f"{aid}.jpg").unlink(missing_ok=True)
+        save_batch(b)
+
+
+def _data_url(path: Path, mime: str) -> str:
+    return f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
+
+
+def _image_part(bid: str, b: dict, aid: str) -> dict:
+    prev = batch_dir(bid) / ".cache" / f"{aid}.jpg"
+    a = b["assets"].get(aid)
+    if not a:
+        raise PlanError(f"asset {aid} is missing")
+    if prev.is_file():
+        url = _data_url(prev, "image/jpeg")
+    else:
+        ext = Path(a["file"]).suffix.lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+            raise PlanError(f"{a['name']}: open the batch in the page once so it can make a preview")
+        url = _data_url(batch_dir(bid) / a["file"], MIME[ext])
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+# ----------------------------------------------------------------------------- drafting
+
+def _job(item: dict) -> dict:
+    it = normalize_item(item)
+    return {**it, "megapixels": float(settings().get("draft_megapixels") or 0.7)}
+
+
+def _keyframes(bid: str, b: dict, job: dict) -> list[dict]:
+    task, secs, parts = keyframe_task(job), f"{clip_seconds(job):.2f}", []
+    frames = {"i2v": [("<Picture 1>, the first frame (0.00 s):", "start_image")],
+              "fl2v": [("Picture 1, the first frame (0.00 s):", "start_image"),
+                       (f"Picture 2, the last frame ({secs} s):", "end_image")],
+              "l2v": [(f"<Picture 1>, the last frame ({secs} s):", "end_image")]}.get(task, [])
+    for label, key in frames:
+        parts += [{"type": "text", "text": label}, _image_part(bid, b, job[key])]
+    return parts
+
+
+def _r2v_content(bid: str, b: dict, job: dict) -> list[dict]:
+    """The layout MiniMaxRefPack's prompt writer sends OpenRouter: a manifest, then each
+    reference labelled with its tag. Videos go whole (soundtrack inside), audio inline."""
+    refs = job.get("refs") or []
+    for kind, most in MAX_REFS.items():
+        if sum(r.get("kind") == kind for r in refs) > most:
+            raise PlanError(f"at most {most} {kind} references")
+    tags = reference_tags(refs)
+    order = [i for k in ("image", "video", "audio") for i, r in enumerate(refs) if r.get("kind") == k]
+    manifest, parts = [], []
+    for i in order:
+        r, tag = refs[i], tags[i]
+        a = b["assets"].get(r["asset"])
+        if not a:
+            raise PlanError(f"asset {r['asset']} is missing")
+        name, path = a.get("name") or "file", batch_dir(bid) / a["file"]
+        manifest.append(f"{tag}: {name}")
+        if r["kind"] == "image":
+            parts += [{"type": "text", "text": f"image_reference {tag} ({name}) - the next image:"},
+                      _image_part(bid, b, r["asset"])]
+        elif r["kind"] == "video":
+            video_tag, _, audio_tag = tag.partition("> ")
+            video_tag = video_tag if not audio_tag else video_tag + ">"
+            parts += [{"type": "text", "text": f"video_reference {video_tag} ({name}) - the next video, whole:"},
+                      {"type": "video_url", "video_url": {"url": _data_url(path, MIME.get(path.suffix.lower(), "video/mp4"))}}]
+            if audio_tag:
+                manifest.append(f"  ({audio_tag}: the soundtrack inside {video_tag})")
+        else:
+            fmt = {".wav": "wav", ".mp3": "mp3"}.get(path.suffix.lower())
+            parts.append({"type": "text", "text": f"audio_reference {tag} ({name}) - the next audio clip:"})
+            parts.append({"type": "input_audio", "input_audio": {"data": base64.b64encode(path.read_bytes()).decode("ascii"),
+                                                                 "format": fmt}}
+                         if fmt else {"type": "text", "text": f"{tag}: audio reference {name} (only wav and mp3 are sent)"})
+    width, height = resolution(job.get("aspect", "9:16"), float(job.get("megapixels", 0.7)))
+    g = math.gcd(width, height)
+    text = (f"USER DIRECTION:\n{job.get('idea', '')}\n\nTARGET FORMAT:\n"
+            f"frame: {width} x {height} (aspect ratio {width // g}:{height // g})\n"
+            f"duration: {float(job.get('duration', 5)):.3f} seconds")
+    if manifest:
+        text += "\n\nReference manifest:\n" + "\n".join(manifest)
+    return [{"type": "text", "text": text}] + parts
+
+
+def _rules(job: dict) -> str:
+    if job["mode"] == "i2v":
+        return PROMPTS.get(f"{keyframe_task(job)}_auto") or PROMPTS["i2v_auto"]
+    return PROMPTS[f"{job['mode']}_auto"]
+
+
+def _check(job: dict) -> None:
+    if job["mode"] == "i2v" and not (job.get("start_image") or job.get("end_image")):
+        raise PlanError("add a start frame, an end frame, or both")
+    if job["mode"] == "r2v" and not job.get("refs"):
+        raise PlanError("add at least one reference")
+
+
+def _drafted_with(job: dict) -> dict:
+    s = settings()
+    return {"model": s["model"], "reasoning_effort": s["reasoning_effort"], "megapixels": job["megapixels"],
+            "mode": job["mode"], "aspect": job["aspect"], "duration": job["duration"],
+            "system_prompts_version": SYSTEM_PROMPTS_VERSION, "at": now_iso()}
+
+
+def draft(bid: str, item: dict) -> dict:
+    b, job = load_batch(bid), _job(item)
+    _check(job)
+    if not job["idea"].strip():
+        raise PlanError("write an idea first")
+    if job["mode"] == "r2v":
+        content = _r2v_content(bid, b, job)
+    else:
+        content = ([{"type": "text", "text": f"USER DIRECTION:\n{job['idea']}\n\n{format_block(job)}"}]
+                   + _keyframes(bid, b, job))
+    text = align_keyframes(job, _openrouter([{"role": "system", "content": _rules(job)},
+                                             {"role": "user", "content": content}]))
+    return {"prompt": text, "drafted_with": _drafted_with(job)}
+
+
+def tweak(bid: str, item: dict, request: str) -> dict:
+    b, job = load_batch(bid), _job(item)
+    _check(job)
+    prompt, request = job["prompt"].strip(), str(request or "").strip()
+    if not prompt:
+        raise PlanError("there's no prompt to tweak yet")
+    if not request:
+        raise PlanError("say what to change")
+    system = PROMPTS["refine"] + "\n\n# PROMPT RULES\n\n" + _rules(job)
+    content = [{"type": "text", "text": f"CHANGE REQUEST:\n{request}\n\n{format_block(job)}\n\nCURRENT PROMPT:\n{prompt}"}]
+    if job["mode"] == "i2v":
+        content += _keyframes(bid, b, job)
+    elif job["mode"] == "r2v":
+        refs = job["refs"]
+        for tag, r in zip(reference_tags(refs), refs):
+            if r["kind"] == "image":
+                content += [{"type": "text", "text": f"image_reference {tag} - the next image:"}, _image_part(bid, b, r["asset"])]
+            else:
+                content.append({"type": "text", "text": f"{tag}: a {r['kind']} reference (not attached here)"})
+    text = align_keyframes(job, _openrouter([{"role": "system", "content": system}, {"role": "user", "content": content}]))
+    return {"prompt": text, "drafted_with": _drafted_with(job)}
+
+
+def _openrouter(messages: list[dict]) -> str:
+    key = api_key()
+    if not key:
+        raise PlanError("add your OpenRouter key (top right)")
+    s = settings()
+    payload = {"model": s["model"], "messages": messages, "max_tokens": 8192}
+    if s.get("reasoning_effort") in ("none", "low", "medium", "high"):
+        payload["reasoning"] = {"effort": s["reasoning_effort"]}
+    req = urllib.request.Request(OPENROUTER_URL, data=json.dumps(payload).encode(), method="POST", headers={
+        "Authorization": f"Bearer {key}", "Content-Type": "application/json", "X-Title": "MMH3 Batch Planner"})
+    try:
+        with urllib.request.urlopen(req, timeout=240) as r:
+            body = json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            msg = (json.loads(e.read() or b"{}").get("error") or {}).get("message")
+        except ValueError:
+            msg = None
+        raise PlanError("OpenRouter rejected the key" if e.code == 401 else f"OpenRouter {e.code}: {msg or e.reason}") from None
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise PlanError(f"can't reach OpenRouter ({getattr(e, 'reason', e)})") from None
+    if isinstance(body, dict) and body.get("error"):
+        err = body["error"]
+        raise PlanError(f"OpenRouter: {err.get('message') if isinstance(err, dict) else err}")
+    try:
+        text = body["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise PlanError(f"OpenRouter returned no text: {str(body)[:200]}") from None
+    if isinstance(text, list):
+        text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
+    text = str(text or "").strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+        text = text.rstrip()
+        if text.endswith("```"):
+            text = text[:-3]
+        text = text.strip()
+    if not text:
+        raise PlanError("OpenRouter returned an empty prompt; try again")
+    return text
+
+
+# ----------------------------------------------------------------------------- export / import
+
+def _slug(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(s or "").lower()).strip("-")[:48] or "batch"
+
+
+def export_doc(b: dict) -> dict:
+    """The batch.json that goes in the zip: canonical items, only the assets they use."""
+    items = [strict_item(i) for i in b["items"]]
+    keep = {a for it in items for a in used_assets(it)}
+    assets = {aid: {k: a[k] for k in ("file", "kind", "name", "sha256", "bytes", "label") if k in a}
+              for aid, a in b["assets"].items() if aid in keep}
+    return {"format": FORMAT, "version": FORMAT_VERSION, "id": b["id"], "name": b.get("name") or "Untitled",
+            "notes": b.get("notes") or "", "created": b.get("created") or now_iso(), "exported": now_iso(),
+            "generator": {"app": APP, "version": APP_VERSION, "system_prompts_version": SYSTEM_PROMPTS_VERSION},
+            "assets": assets, "items": items}
+
+
+def preview_md(doc: dict) -> str:
+    """A readable copy for your phone. batch.json is the only thing an importer reads."""
+    names = {"t2v": "Text", "i2v": "Image", "r2v": "Reference"}
+    lines = [f"# {doc['name']}", "", f"{len(doc['items'])} prompts · exported {doc['exported']}", ""]
+    if doc["notes"]:
+        lines += [doc["notes"], ""]
+    for n, it in enumerate(doc["items"], 1):
+        rec = "Compare" if it["compare"] else it["recipe"]["label"]
+        lines += [f"## {n}. {it['title'] or 'Untitled'}{'' if it['enabled'] else ' (off)'}", "",
+                  f"{names[it['mode']]} · {it['clip_seconds']:.2f} s · {it['aspect']} · {rec} · "
+                  f"seed {it['seed'] if it['seed'] is not None else 'random'} · ×{it['count']}", ""]
+        files = [doc["assets"][a]["name"] for a in used_assets(it) if a in doc["assets"]]
+        if files:
+            lines += ["Files: " + ", ".join(files), ""]
+        if it["prompt_mode"] == "auto":
+            lines += ["Auto on the pod, from this idea:", "", "> " + it["idea"].replace("\n", "\n> "), ""]
+        else:
+            lines += ["```", it["prompt"], "```", ""]
+    return "\n".join(lines)
+
+
+def export_zip(bid: str, dest: Path) -> str:
+    with _lock:
+        b = load_batch(bid)
+        root = batch_dir(bid)
+        errors = [x for x in validate(b, root) if x["level"] == "error" and _enabled(b, x["item"])]
+        if errors:
+            raise PlanError(f"{len(errors)} problem(s) to fix before export")
+        doc = export_doc(b)
+        with zipfile.ZipFile(dest, "w") as z:
+            z.writestr("batch.json", json.dumps(doc, indent=2, ensure_ascii=False), compress_type=zipfile.ZIP_DEFLATED)
+            z.writestr("preview.md", preview_md(doc), compress_type=zipfile.ZIP_DEFLATED)
+            for a in doc["assets"].values():
+                z.write(root / a["file"], a["file"], compress_type=zipfile.ZIP_STORED)
+    return f"{_slug(doc['name'])}.mmh3batch.zip"
+
+
+def read_zip(path: Path) -> tuple[zipfile.ZipFile, dict]:
+    """Open and check an exported batch (the same checks Studio's importer makes)."""
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile:
+        raise PlanError("not a zip file") from None
+    for info in z.infolist():
+        n = info.filename
+        if n.startswith("/") or ".." in Path(n).parts or "\\" in n:
+            raise PlanError(f"unsafe path in zip: {n}")
+    try:
+        doc = json.loads(z.read("batch.json"))
+    except KeyError:
+        raise PlanError("no batch.json in the zip") from None
+    except ValueError:
+        raise PlanError("batch.json isn't valid JSON") from None
+    if doc.get("format") != FORMAT:
+        raise PlanError("not an MMH3 batch")
+    if int(doc.get("version") or 0) > FORMAT_VERSION:
+        raise PlanError(f"made by a newer planner (format v{doc.get('version')}); update this one")
+    if not ID_RE.match(str(doc.get("id", ""))):
+        raise PlanError("batch has a bad id")
+    names = set(z.namelist())
+    for aid, a in (doc.get("assets") or {}).items():
+        if not ASSET_RE.match(aid) or a.get("file") not in names or not str(a.get("file")).startswith("assets/"):
+            raise PlanError(f"asset {aid} is missing from the zip")
+    return z, doc
+
+
+def import_zip(path: Path, mode: str) -> dict:
+    """mode: 'ask' (refuse if the id exists), 'replace' or 'copy'."""
+    z, doc = read_zip(path)
+    with z, _lock:
+        bid = doc["id"]
+        exists = (batches_root() / bid / "batch.json").is_file()
+        if exists and mode == "ask":
+            return {"conflict": True, "id": bid, "name": doc.get("name")}
+        if exists and mode == "copy":
+            bid = "b_" + uuid.uuid4().hex[:10]
+            doc["name"] = (doc.get("name") or "Batch") + " (copy)"
+        root = batches_root() / bid
+        if exists and mode == "replace":
+            shutil.rmtree(root, ignore_errors=True)
+        (root / "assets").mkdir(parents=True, exist_ok=True)
+        for aid, a in doc["assets"].items():
+            h = hashlib.sha256()
+            with z.open(a["file"]) as src, open(root / a["file"], "wb") as dst:
+                while chunk := src.read(1 << 20):
+                    h.update(chunk)
+                    dst.write(chunk)
+            if a.get("sha256") and h.hexdigest() != a["sha256"]:
+                raise PlanError(f"{a.get('name') or aid} is damaged in the zip")
+        b = {"format": FORMAT, "version": FORMAT_VERSION, "id": bid, "name": doc.get("name") or "Imported",
+             "notes": doc.get("notes") or "", "created": doc.get("created") or now_iso(),
+             "assets": doc["assets"], "items": [normalize_item(i) for i in doc.get("items") or []]}
+        save_batch(b)
+        return {"id": bid, "name": b["name"]}
+
+
+# ----------------------------------------------------------------------------- web
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):  # quiet
+        pass
+
+    def _send(self, code: int, body, ctype="application/json", headers=None) -> None:
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _json(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}") if n else {}
+
+    def _route(self):
+        u = urlparse(self.path)
+        return [unquote(p) for p in u.path.strip("/").split("/") if p], parse_qs(u.query)
+
+    def _file(self, path: Path, mime: str) -> None:
+        size = path.stat().st_size
+        rng = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range") or "")
+        start, end = 0, size - 1
+        if rng and (rng.group(1) or rng.group(2)):
+            if rng.group(1):
+                start = int(rng.group(1))
+                end = min(size - 1, int(rng.group(2))) if rng.group(2) else size - 1
+            else:
+                start = max(0, size - int(rng.group(2)))
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        self.send_response(206 if rng else 200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        if rng:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = f.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
+    def _guard(self, fn):
+        try:
+            fn()
+        except PlanError as e:
+            self.close_connection = True  # an upload may not have been read to the end
+            self._send(400, {"error": str(e)})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:  # keep the page informed instead of hanging
+            self.close_connection = True
+            self._send(500, {"error": f"{type(e).__name__}: {e}"})
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        self._guard(self._get)
+
+    def do_POST(self):
+        self._guard(self._post)
+
+    def do_PUT(self):
+        self._guard(self._put)
+
+    def do_DELETE(self):
+        self._guard(self._delete)
+
+    def _get(self):
+        parts, q = self._route()
+        if not parts:
+            return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+        if parts == ["api", "state"]:
+            s = settings()
+            return self._send(200, {
+                "key": bool(api_key()), "key_from_env": bool(os.environ.get("OPENROUTER_API_KEY")),
+                "model": s["model"], "effort": s["reasoning_effort"], "draft_megapixels": s["draft_megapixels"],
+                "batches": list_batches(), "recipes": recipe_catalog(), "aspects": list(ASPECTS),
+                "limits": {"duration": DURATION, "count": COUNT, "refs": MAX_REFS},
+                "exts": sorted(KIND_OF_EXT), "data": str(DATA), "system_prompts_version": SYSTEM_PROMPTS_VERSION,
+                "version": APP_VERSION})
+        if len(parts) == 3 and parts[:2] == ["api", "batches"]:
+            b = load_batch(parts[2])
+            return self._send(200, {"batch": b, "issues": validate(b, batch_dir(b["id"])),
+                                    "previews": sorted(p.stem for p in (batch_dir(b["id"]) / ".cache").glob("*.jpg"))})
+        if len(parts) == 4 and parts[:2] == ["api", "batches"] and parts[3] == "export.zip":
+            fd, tmp = tempfile.mkstemp(suffix=".zip")
+            os.close(fd)
+            try:
+                name = export_zip(parts[2], Path(tmp))
+                data = Path(tmp).read_bytes()
+            finally:
+                os.unlink(tmp)
+            return self._send(200, data, "application/zip",
+                              {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
+        if len(parts) == 3 and parts[0] == "asset":
+            b = load_batch(parts[1])
+            a = b["assets"].get(parts[2])
+            if not a:
+                return self._send(404, {"error": "no such asset"})
+            if q.get("preview") and (batch_dir(b["id"]) / ".cache" / f"{parts[2]}.jpg").is_file():
+                return self._file(batch_dir(b["id"]) / ".cache" / f"{parts[2]}.jpg", "image/jpeg")
+            return self._file(batch_dir(b["id"]) / a["file"], MIME.get(Path(a["file"]).suffix.lower(), "application/octet-stream"))
+        self._send(404, {"error": "not found"})
+
+    def _post(self):
+        parts, q = self._route()
+        if parts == ["api", "settings"]:
+            body, s = self._json(), settings()
+            for k in ("key", "model", "reasoning_effort"):
+                if isinstance(body.get(k), str):
+                    s[k] = body[k].strip() or (DEFAULT_MODEL if k == "model" else s.get(k))
+            if body.get("draft_megapixels") is not None:
+                s["draft_megapixels"] = round(_num(body["draft_megapixels"], 0.7, 0.25, 1.2), 2)
+            _write(DATA / "settings.json", s)
+            return self._send(200, {"ok": True})
+        if parts == ["api", "batches"]:
+            return self._send(200, new_batch(self._json().get("name", "")))
+        if parts == ["api", "import"]:
+            n = int(self.headers.get("Content-Length") or 0)
+            fd, tmp = tempfile.mkstemp(suffix=".zip")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    left = n
+                    while left > 0:
+                        chunk = self.rfile.read(min(1 << 20, left))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        left -= len(chunk)
+                return self._send(200, import_zip(Path(tmp), (q.get("mode") or ["ask"])[0]))
+            finally:
+                os.unlink(tmp)
+        if len(parts) == 4 and parts[:2] == ["api", "batches"]:
+            bid, action = parts[2], parts[3]
+            if action == "duplicate":
+                return self._send(200, duplicate_batch(bid))
+            if action == "assets":
+                name = (q.get("name") or ["file"])[0]
+                return self._send(200, add_asset(bid, name, self.rfile, int(self.headers.get("Content-Length") or 0)))
+            if action == "draft":
+                return self._send(200, draft(bid, self._json().get("item") or {}))
+            if action == "tweak":
+                body = self._json()
+                return self._send(200, tweak(bid, body.get("item") or {}, body.get("request") or ""))
+        if len(parts) == 6 and parts[:2] == ["api", "batches"] and parts[3] == "assets" and parts[5] == "preview":
+            n = int(self.headers.get("Content-Length") or 0)
+            save_preview(parts[2], parts[4], self.rfile.read(n))
+            return self._send(200, {"ok": True})
+        self._send(404, {"error": "not found"})
+
+    def _put(self):
+        parts, _ = self._route()
+        if len(parts) == 3 and parts[:2] == ["api", "batches"]:
+            body = self._json()
+            with _lock:
+                b = load_batch(parts[2])
+                if "name" in body:
+                    b["name"] = str(body["name"] or "").strip()[:80] or "Untitled"
+                if "notes" in body:
+                    b["notes"] = str(body["notes"] or "")
+                if isinstance(body.get("items"), list):
+                    b["items"] = [normalize_item(i) for i in body["items"]]
+                for aid, label in (body.get("labels") or {}).items():
+                    if aid in b["assets"]:
+                        b["assets"][aid]["label"] = str(label or "").strip()[:60]
+                save_batch(b)
+            return self._send(200, {"batch": b, "issues": validate(b, batch_dir(b["id"]))})
+        self._send(404, {"error": "not found"})
+
+    def _delete(self):
+        parts, _ = self._route()
+        if len(parts) == 3 and parts[:2] == ["api", "batches"]:
+            delete_batch(parts[2])
+            return self._send(200, {"ok": True})
+        if len(parts) == 5 and parts[:2] == ["api", "batches"] and parts[3] == "assets":
+            delete_asset(parts[2], parts[4])
+            return self._send(200, {"ok": True})
+        self._send(404, {"error": "not found"})
+
+
+def main() -> None:
+    global DATA
+    ap = argparse.ArgumentParser(description="MMH3 Batch Planner")
+    ap.add_argument("--port", type=int, default=7879)
+    ap.add_argument("--data", help="folder for batches and settings (default: mmh3_planner_data next to this file)")
+    ap.add_argument("--no-browser", action="store_true")
+    args = ap.parse_args()
+    if args.data:
+        DATA = Path(args.data).expanduser().resolve()
+    batches_root().mkdir(parents=True, exist_ok=True)
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    url = f"http://127.0.0.1:{args.port}"
+    print(f"MMH3 Batch Planner on {url}  (data: {DATA})  Ctrl+C to stop")
+    if not args.no_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MMH3 Batch Planner</title><link rel="icon" href="data:,">
+<style>
+:root{--bg:#0f1319;--card:#171d26;--well:#0f141b;--line:#263040;--ink:#e8edf4;--ink2:#9aa7b8;--ink3:#6b7889;--acc:#f0a93b;--bad:#ef6b6b;--ok:#5bc38a;--warn:#f3c27a;--r:14px}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{position:sticky;top:0;z-index:5;background:rgba(15,19,25,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px;padding:10px 16px;min-height:56px}
+header h1{font-size:17px;margin:0;letter-spacing:.2px;white-space:nowrap}header h1 span{color:var(--ink3);font-weight:500}
+header .crumb{color:var(--ink2);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.spacer{flex:1}
+.wrap{max-width:1240px;margin:0 auto;padding:16px}
+.cols{display:grid;grid-template-columns:330px minmax(0,1fr);gap:16px;align-items:start}
+@media (max-width:900px){.cols{grid-template-columns:minmax(0,1fr)}.wrap{padding:10px}#pmode{min-width:0!important;flex:1 1 100%}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:16px;margin-bottom:16px}
+.sticky{position:sticky;top:72px}@media (max-width:900px){.sticky{position:static}}
+h2{font-size:12.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--ink2);margin:0 0 10px}
+label.l{display:block;font-size:13px;color:var(--ink2);margin:14px 0 6px}
+textarea,input[type=text],input[type=number],input[type=password],select{width:100%;background:var(--well);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:9px 11px;font:inherit}
+input[type=number]{padding:7px 9px}
+textarea{resize:vertical;min-height:84px}textarea.mono{min-height:300px;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+textarea:focus,input:focus,select:focus{outline:2px solid rgba(240,169,59,.5);border-color:transparent}
+input[type=checkbox]{accent-color:var(--acc);width:16px;height:16px}
+.seg{display:flex;background:var(--well);border:1px solid var(--line);border-radius:12px;padding:3px;gap:3px}
+.seg button{flex:1;white-space:nowrap;background:none;border:0;color:var(--ink2);padding:8px;border-radius:9px;font:inherit;font-weight:600;cursor:pointer}
+.seg button.on{background:var(--line);color:var(--ink)}.seg button:disabled{opacity:.45;cursor:default}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.row>*{flex:1;min-width:110px}.row>.fit{flex:0 0 auto;min-width:0}
+.btn{background:#222b38;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:9px 14px;font:inherit;font-weight:600;cursor:pointer;white-space:nowrap;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.btn:hover{border-color:#3a475a}.btn.primary{background:var(--acc);border-color:var(--acc);color:#1b1305}.btn.small{padding:5px 10px;font-size:13px}
+.btn.ghost{background:none}.btn.danger{color:var(--bad)}.btn:disabled{opacity:.5;cursor:default}.btn.icon{padding:5px 8px;min-width:30px}
+.note{font-size:12.5px;color:var(--ink3);margin:8px 0 0}.warn{color:var(--warn)}.bad{color:var(--bad)}.okc{color:var(--ok)}
+.chip{display:inline-block;font-size:11px;font-weight:700;padding:1px 7px;border-radius:99px;background:#233046;color:#9cc3ff;margin-right:6px;vertical-align:1px}
+.chip.auto{background:#2d2a1a;color:var(--warn)}.chip.off{background:#2a2f38;color:var(--ink3)}
+/* home */
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.bcard{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px;cursor:pointer;text-align:left;color:var(--ink);font:inherit}
+.bcard:hover{border-color:#3a475a}.bcard h3{margin:0 0 4px;font-size:16px}.bcard .sub{font-size:12.5px;color:var(--ink3)}
+.empty{color:var(--ink3);text-align:center;padding:40px 10px}
+/* items list */
+.items{display:flex;flex-direction:column;gap:6px;margin-top:6px}
+.it{display:flex;gap:8px;align-items:center;border:1px solid var(--line);border-radius:11px;padding:8px 10px;background:var(--well);cursor:pointer}
+.it.cur{border-color:var(--acc)}.it.dis{opacity:.55}
+.it .n{color:var(--ink3);font-size:12px;width:20px;text-align:right;flex:0 0 auto}
+.it .t{flex:1;min-width:0}.it .t b{display:block;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.it .t span{font-size:11.5px;color:var(--ink3)}
+.st{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:var(--ok)}.st.w{background:var(--warn)}.st.e{background:var(--bad)}.st.o{background:#3b4656}
+.it .mv{display:none;gap:2px}.it.cur .mv{display:flex}
+/* media */
+.frames{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.drop{position:relative;border:1.5px dashed #344156;border-radius:12px;min-height:120px;display:grid;place-items:center;text-align:center;color:var(--ink3);font-size:13px;cursor:pointer;overflow:hidden;background:var(--well);padding:6px}
+.drop img{width:100%;height:100%;object-fit:contain;max-height:200px;display:block}
+.x{position:absolute;top:6px;right:6px;background:rgba(0,0,0,.6);color:#fff;border:0;border-radius:99px;width:26px;height:26px;cursor:pointer;z-index:2}
+.refs{display:grid;grid-template-columns:repeat(auto-fill,minmax(128px,1fr));gap:10px;margin-top:10px}
+.ref{position:relative;background:var(--well);border:1px solid var(--line);border-radius:12px;overflow:hidden;font-size:12px}
+.ref .media{height:92px;display:grid;place-items:center;background:#0a0e14;color:var(--ink3);font-size:22px}
+.ref .media img,.ref .media video{width:100%;height:92px;object-fit:cover;display:block}
+.ref .meta{padding:6px 8px}.ref .tag{color:var(--acc);font-weight:700}.ref .name{color:var(--ink3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ref label{display:flex;gap:6px;align-items:center;margin-top:4px;color:var(--ink2)}
+.ref .ord{display:flex;gap:4px;margin-top:4px}
+.addref{border:1.5px dashed #344156;border-radius:12px;display:grid;place-items:center;min-height:150px;color:var(--ink3);cursor:pointer;background:none;font:inherit}
+.dur{display:flex;align-items:center;gap:12px}.dur input{flex:1;accent-color:var(--acc)}.dur b{min-width:70px;text-align:right}
+details.tune{margin-top:10px;border:1px solid var(--line);border-radius:12px;padding:8px 12px;background:var(--well)}
+details.tune summary{cursor:pointer;color:var(--ink2);font-size:13.5px;font-weight:600}
+.fields{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px 12px;margin-top:8px}
+.fields label{font-size:12px;color:var(--ink2);display:block;margin-bottom:4px}
+.fields .on{color:var(--acc)}
+.sum{font-size:12.5px;color:var(--ink2);margin-top:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.issues{margin:0;padding:0;list-style:none}.issues li{font-size:13px;padding:6px 0;border-top:1px solid var(--line)}.issues li:first-child{border-top:0}
+.issues a{color:inherit}
+.save{font-size:12px;color:var(--ink3)}
+.pick{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;max-height:52vh;overflow:auto;margin-top:10px}
+.pick button{position:relative;background:var(--well);border:1px solid var(--line);border-radius:10px;padding:0;overflow:hidden;cursor:pointer;color:var(--ink);font:inherit;text-align:left}
+.pick button:hover{border-color:var(--acc)}.pick button[disabled]{opacity:.35;cursor:default}
+.pick .media{height:80px;display:grid;place-items:center;background:#0a0e14;font-size:22px;color:var(--ink3)}
+.pick .media img,.pick .media video{width:100%;height:80px;object-fit:cover}
+.pick .nm{font-size:11.5px;padding:4px 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.assets{display:flex;flex-direction:column;gap:6px;max-height:55vh;overflow:auto}
+.asset{display:flex;gap:10px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:6px;background:var(--well)}
+.asset .media{width:54px;height:40px;flex:0 0 auto;border-radius:6px;overflow:hidden;display:grid;place-items:center;background:#0a0e14;color:var(--ink3)}
+.asset .media img,.asset .media video{width:100%;height:100%;object-fit:cover}
+.asset input{padding:5px 8px}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:#222b38;border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:.2s;pointer-events:none;max-width:90vw;z-index:30}
+#toast.on{opacity:1}#toast.bad{border-color:var(--bad);color:#ffd2d2}
+.busy{position:relative;color:transparent!important}.busy::after{content:"";position:absolute;inset:0;margin:auto;width:16px;height:16px;border:2px solid var(--ink);border-right-color:transparent;border-radius:50%;animation:s .7s linear infinite}
+.btn.primary.busy::after{border-color:#1b1305;border-right-color:transparent}
+@keyframes s{to{transform:rotate(360deg)}}
+dialog{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:var(--r);width:min(560px,94vw);padding:18px}
+dialog.wide{width:min(760px,94vw)}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog h2{margin-bottom:6px}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block;background:var(--bad)}.dot.ok{background:var(--ok)}
+.hidden{display:none!important}
+.dropping{outline:2px dashed var(--acc);outline-offset:-6px}
+</style></head>
+<body>
+<header>
+  <h1><a href="#/" style="color:inherit;text-decoration:none">MMH3 <span>Batch Planner</span></a></h1>
+  <span class="crumb" id="crumb"></span>
+  <span class="spacer"></span>
+  <span class="save" id="saveState"></span>
+  <button class="btn small ghost" id="setBtn"><span class="dot" id="keyDot"></span> Settings</button>
+</header>
+<div class="wrap" id="view"></div>
+
+<dialog id="setDlg"><form method="dialog">
+  <h2>Settings</h2>
+  <label class="l">OpenRouter API key</label><input type="password" id="keyIn" placeholder="sk-or-…" autocomplete="off">
+  <p class="note" id="keyNote"></p>
+  <label class="l">Prompting model</label><input type="text" id="modelIn">
+  <label class="l">Reasoning</label><select id="effortIn"><option>none</option><option>low</option><option>medium</option><option>high</option></select>
+  <label class="l">Draft at this size</label><select id="mpIn"></select>
+  <p class="note">The prompt writer is told the frame size. The real size is picked on the pod, so this only matters for drafting; keep it near what you usually render at.</p>
+  <div class="row" style="margin-top:16px"><button class="btn ghost" value="cancel">Cancel</button><button class="btn primary" id="setSave" value="ok">Save</button></div>
+</form></dialog>
+
+<dialog id="dlg"></dialog>
+<input type="file" id="picker" hidden>
+<div id="toast"></div>
+
+<script>
+const $ = (s, el = document) => el.querySelector(s), $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const MODES = { t2v: "Text", i2v: "Image", r2v: "Reference" };
+const FAM = { t2v: "fl2v", i2v: "fl2v", r2v: "ref2v" };
+const ASPECT_RATIO = { "9:16": [9, 16], "16:9": [16, 9], "1:1": [1, 1], "2:3": [2, 3], "3:2": [3, 2], "3:4": [3, 4], "4:3": [4, 3], "21:9": [21, 9] };
+const SAMPLERS = ["euler", "euler_ancestral", "euler_cfg_pp", "heun", "dpm_2", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_sde", "dpmpp_3m_sde", "lcm", "res_multistep", "uni_pc", "ddim", "er_sde", "gradient_estimation"];
+const SCHEDULERS = ["simple", "normal", "beta", "karras", "exponential", "sgm_uniform", "linear_quadratic", "kl_optimal", "ddim_uniform"];
+let S = {}, B = null, I = [], cur = null, previews = new Set(), undo = {}, saveT = null, saving = false, again = false;
+
+// ------------------------------------------------------------------ helpers
+function toast(msg, bad) { const t = $("#toast"); t.textContent = msg; t.className = "on" + (bad ? " bad" : ""); clearTimeout(t._h); t._h = setTimeout(() => t.className = "", bad ? 5000 : 2200); }
+async function api(path, body, method) {
+  const r = await fetch(path, { method: method || (body ? "POST" : "GET"), headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  return j;
+}
+async function raw(path, blob) {
+  const r = await fetch(path, { method: "POST", body: blob });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  return j;
+}
+async function busy(btn, fn) { btn.disabled = true; btn.classList.add("busy"); try { await fn(); } catch (e) { toast(e.message, true); } finally { btn.disabled = false; btn.classList.remove("busy"); } }
+const uid = (p) => p + Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, "0")).join("");
+const frames = (s) => { let n = Math.max(5, Math.round(s * 24)); return n + ((5 - n % 17) % 17 + 17) % 17; };
+const secs = (d) => (frames(d) / 24).toFixed(2);
+function res(aspect, mp) { const [w, h] = ASPECT_RATIO[aspect]; const sc = Math.sqrt(mp * 1048576 / (w * h)); return [Math.round(w * sc / 32) * 32, Math.round(h * sc / 32) * 32]; }
+function tags(refs) {
+  const t = refs.map(() => ""); let p = 0, v = 0, a = 0;
+  refs.forEach((r, i) => { if (r.kind === "image") t[i] = `<Picture ${++p}>`; });
+  refs.forEach((r, i) => { if (r.kind === "video") { t[i] = `<Video ${++v}>`; if (r.use_soundtrack !== false) t[i] += ` <Audio ${++a}>`; } });
+  refs.forEach((r, i) => { if (r.kind === "audio") t[i] = `<Audio ${++a}>`; });
+  return t;
+}
+const kindOf = (name) => { const e = "." + String(name).split(".").pop().toLowerCase(); const x = S.exts || []; if (!x.includes(e)) return ""; return /\.(png|jpe?g|webp|bmp)$/.test(e) ? "image" : /\.(wav|mp3|flac|m4a|aac|ogg)$/.test(e) ? "audio" : "video"; };
+const assetUrl = (aid, preview) => `/asset/${B.id}/${aid}${preview ? "?preview=1" : ""}`;
+function thumb(aid) {
+  const a = B.assets[aid]; if (!a) return "?";
+  if (a.kind === "image") return `<img src="${assetUrl(aid, true)}" alt="" loading="lazy">`;
+  if (a.kind === "video") return `<video src="${assetUrl(aid)}#t=0.1" muted playsinline preload="metadata"></video>`;
+  return "♪";
+}
+const item = () => B && B.items.find((x) => x.id === cur);
+function issuesFor(id) { return I.filter((x) => x.item === id); }
+function status(it) {
+  if (!it.enabled) return "o";
+  const is = issuesFor(it.id);
+  return is.some((x) => x.level === "error") ? "e" : is.length ? "w" : "";
+}
+function snippet(it) { return it.title || (it.idea || it.prompt || "").replace(/\s+/g, " ").slice(0, 60) || "Untitled"; }
+
+// ------------------------------------------------------------------ recipes
+const fam = (it) => S.recipes[FAM[it.mode]];
+const builtin = (f, id) => f.recipes.find((r) => r.id === id);
+const VKEYS = ["lora", "strength", "steps", "sampler", "scheduler", "shift", "extend", "ref_image_size"];
+function baseValues(r) { const o = {}; VKEYS.forEach((k) => { if (r[k] !== undefined && r[k] !== null) o[k] = JSON.parse(JSON.stringify(r[k])); }); if (r.lora === null) o.lora = null; return o; }
+function effective(it) {  // client-side mirror of the server's recipe values, for the summary line
+  const rec = it.recipe || {}, f = fam(it);
+  if (!rec.id) return null;
+  if (rec.id === "custom") return rec.values || {};
+  const b = builtin(f, rec.id);
+  if (!b) return rec.values;
+  const v = baseValues(b);
+  Object.entries(rec.overrides || {}).forEach(([k, x]) => { if ((k === "shift" || k === "extend") && x === "off") delete v[k]; else v[k] = x; });
+  return v;
+}
+function summary(v, f) {
+  if (!v) return "";
+  const p = [`${v.steps} steps`, `${v.sampler}/${v.scheduler}`];
+  p.push(v.lora ? `${f.turbo[v.lora] || v.lora} @ ${(+v.strength).toFixed(2)}` : "no turbo LoRA");
+  p.push(v.shift ? `shift ${v.shift[0]}/${v.shift[1]}` : "default shift");
+  if (v.extend) p.push(`+${v.extend.steps} passes ${v.extend.start}→${v.extend.end}`);
+  if (v.ref_image_size) p.push(`refs ${v.ref_image_size}`);
+  return p.join(" · ");
+}
+function podDefaultNote(it) {
+  const f = fam(it), d = builtin(f, f.default), av = f.av_recipe && builtin(f, f.av_recipe);
+  const hasAv = it.mode === "r2v" && it.refs.some((r) => r.kind === "video" || r.kind === "audio");
+  if (hasAv && av) return `Uses the pod's audio/video recipe (${av.label} unless you changed it), like Create does when a reference has video or audio.`;
+  return `Uses whatever the pod's default is when you queue (${d ? d.label : f.default} unless you changed it).`;
+}
+
+// ------------------------------------------------------------------ routing
+window.onhashchange = route;
+async function route() {
+  await flush();
+  const m = location.hash.match(/^#\/b\/([\w-]+)(?:\/([\w-]+))?/);
+  if (!m) { B = null; cur = null; return home(); }
+  if (!B || B.id !== m[1]) {
+    try { const r = await api(`/api/batches/${m[1]}`); B = r.batch; I = r.issues; previews = new Set(r.previews); undo = {}; }
+    catch (e) { toast(e.message, true); location.hash = "#/"; return; }
+    makePreviews();
+  }
+  cur = m[2] && B.items.some((x) => x.id === m[2]) ? m[2] : (B.items[0] || {}).id || null;
+  batchView();
+}
+const go = (bid, iid) => { location.hash = `#/b/${bid}${iid ? "/" + iid : ""}`; };
+
+// ------------------------------------------------------------------ home
+async function home() {
+  S = await api("/api/state"); $("#keyDot").classList.toggle("ok", S.key);
+  $("#crumb").textContent = ""; $("#saveState").textContent = "";
+  const bs = S.batches;
+  $("#view").innerHTML = `
+    <div class="row" style="margin-bottom:14px"><h2 class="fit" style="margin:0">Batches</h2><span class="spacer"></span>
+      <button class="btn fit" id="impBtn">Import zip</button><button class="btn primary fit" id="newB">New batch</button></div>
+    ${bs.length ? `<div class="grid">${bs.map((b) => `<button class="bcard" data-b="${b.id}"><h3>${esc(b.name)}</h3>
+      <div class="sub">${b.enabled}${b.enabled !== b.items ? ` of ${b.items}` : ""} prompt${b.items === 1 ? "" : "s"} · ${b.seconds} s of video</div>
+      <div class="sub">${b.errors ? `<span class="bad">${b.errors} to fix</span> · ` : b.items ? `<span class="okc">ready</span> · ` : ""}${b.updated ? new Date(b.updated).toLocaleString() : ""}</div></button>`).join("")}</div>`
+      : `<div class="card empty">No batches yet. Start one, add prompts and their files, then export a zip to import on the pod.</div>`}
+    <p class="note">Stored in ${esc(S.data)}</p>`;
+  $$("[data-b]").forEach((b) => b.onclick = () => go(b.dataset.b));
+  $("#newB").onclick = async () => { const b = await api("/api/batches", { name: "New batch" }); go(b.id); };
+  $("#impBtn").onclick = importZip;
+}
+
+// ------------------------------------------------------------------ batch view
+function batchView() {
+  $("#crumb").textContent = "› " + (B.name || "Untitled");
+  $("#view").innerHTML = `<div class="cols">
+    <aside class="sticky">
+      <div class="card">
+        <input type="text" id="bName" value="${esc(B.name)}" placeholder="Batch name" style="font-weight:700;font-size:16px">
+        <textarea id="bNotes" placeholder="Notes (optional)" style="min-height:52px;margin-top:8px">${esc(B.notes || "")}</textarea>
+        <div class="row" style="margin-top:10px"><button class="btn primary" id="expBtn">Export zip</button><button class="btn fit" id="moreBtn">More…</button></div>
+        <p class="note" id="bSum"></p>
+      </div>
+      <div class="card">
+        <div class="row"><h2 class="fit" style="margin:0">Prompts</h2><span class="spacer"></span><button class="btn small fit" id="addBtn">+ Add</button></div>
+        <div class="items" id="items"></div>
+      </div>
+    </aside>
+    <section id="editor"></section></div>`;
+  $("#bName").oninput = (e) => { B.name = e.target.value; $("#crumb").textContent = "› " + (B.name || "Untitled"); scheduleSave(); };
+  $("#bNotes").oninput = (e) => { B.notes = e.target.value; scheduleSave(); };
+  $("#addBtn").onclick = addItem;
+  $("#expBtn").onclick = (e) => busy(e.currentTarget, exportZip);
+  $("#moreBtn").onclick = moreMenu;
+  renderList(); renderEditor();
+}
+function renderList() {
+  const box = $("#items"); if (!box) return;
+  box.innerHTML = B.items.length ? B.items.map((it, n) => `<div class="it ${it.id === cur ? "cur" : ""} ${it.enabled ? "" : "dis"}" data-i="${it.id}">
+      <span class="n">${n + 1}</span><span class="st ${status(it)}"></span>
+      <div class="t"><b>${esc(snippet(it))}</b><span><span class="chip ${it.enabled ? (it.prompt_mode === "auto" ? "auto" : "") : "off"}">${MODES[it.mode]}${it.prompt_mode === "auto" ? " · auto" : ""}</span>${secs(it.duration)} s · ${it.aspect}${it.count > 1 ? ` · ×${it.count}` : ""}</span></div>
+      <div class="mv"><button class="btn small icon ghost" data-up="${n}" title="Move up">↑</button><button class="btn small icon ghost" data-dn="${n}" title="Move down">↓</button></div></div>`).join("")
+    : `<p class="note">No prompts yet.</p>`;
+  $$("[data-i]", box).forEach((el) => el.onclick = (e) => { if (e.target.closest("button")) return; go(B.id, el.dataset.i); });
+  $$("[data-up]", box).forEach((b) => b.onclick = () => move(+b.dataset.up, -1));
+  $$("[data-dn]", box).forEach((b) => b.onclick = () => move(+b.dataset.dn, 1));
+  const on = B.items.filter((x) => x.enabled), clips = on.reduce((a, x) => a + (x.compare ? (fam(x).compare.length || 1) : x.count), 0);
+  const total = on.reduce((a, x) => a + frames(x.duration) / 24 * (x.compare ? (fam(x).compare.length || 1) : x.count), 0);
+  const errs = I.filter((x) => x.level === "error" && (!x.item || on.some((i) => i.id === x.item))).length;
+  $("#bSum").innerHTML = `${on.length} prompt${on.length === 1 ? "" : "s"} → ${clips} clip${clips === 1 ? "" : "s"}, ${total.toFixed(1)} s of video. ${errs ? `<span class="bad">${errs} to fix before export.</span>` : on.length ? `<span class="okc">Ready to export.</span>` : ""}`;
+}
+function move(n, d) {
+  const m = n + d; if (m < 0 || m >= B.items.length) return;
+  [B.items[n], B.items[m]] = [B.items[m], B.items[n]]; scheduleSave(); renderList();
+}
+function newItem(from) {
+  const f = from || {};
+  return { id: uid("p_"), title: "", enabled: true, mode: f.mode || "t2v", prompt_mode: f.prompt_mode || "final", idea: "", prompt: "",
+    aspect: f.aspect || "9:16", duration: f.duration || 5, seed: null, count: f.count || 1, compare: false,
+    recipe: f.recipe ? JSON.parse(JSON.stringify(f.recipe)) : { id: null }, start_image: null, end_image: null, refs: [], drafted_with: null, notes: "" };
+}
+function addItem() {
+  const it = newItem(item() || B.items[B.items.length - 1]);
+  const at = B.items.findIndex((x) => x.id === cur);
+  B.items.splice(at < 0 ? B.items.length : at + 1, 0, it); scheduleSave(); go(B.id, it.id);
+}
+
+// ------------------------------------------------------------------ editor
+function renderEditor() {
+  const ed = $("#editor"); if (!ed) return;
+  const it = item();
+  if (!it) { ed.innerHTML = `<div class="card empty">Add a prompt to start.<br><br><button class="btn primary" id="add2">+ Add prompt</button></div>`; $("#add2").onclick = addItem; return; }
+  const f = fam(it), [w, h] = res(it.aspect, S.draft_megapixels || 0.7), rec = it.recipe || { id: null };
+  const recOpts = [`<option value="">Pod default</option>`].concat(f.recipes.map((r) => `<option value="${esc(r.id)}" ${rec.id === r.id ? "selected" : ""}>${esc(r.label)}</option>`),
+    [`<option value="custom" ${rec.id === "custom" ? "selected" : ""}>Custom…</option>`,
+     `<option value="__pod" ${rec.id && rec.id !== "custom" && !builtin(f, rec.id) ? "selected" : ""}>One of my pod recipes (by id)…</option>`]);
+  const u = undo[it.id] || [];
+  ed.innerHTML = `
+  <div class="card">
+    <div class="row"><input type="text" id="title" value="${esc(it.title)}" placeholder="Name (optional)" style="flex:3;font-weight:600">
+      <label class="fit row" style="gap:6px;min-width:0;color:var(--ink2);font-size:13.5px"><input type="checkbox" id="enabled" ${it.enabled ? "checked" : ""}> In batch</label>
+      <button class="btn small fit" id="dupBtn" title="Duplicate">Duplicate</button><button class="btn small ghost danger fit" id="delBtn">Delete</button></div>
+    <div class="seg" id="modes" style="margin-top:12px">${Object.entries(MODES).map(([m, n]) => `<button data-m="${m}" class="${it.mode === m ? "on" : ""}">${n}</button>`).join("")}</div>
+    ${it.mode === "i2v" ? `<label class="l">Frames <span class="note" style="margin:0">— start, end, or both</span></label>
+      <div class="frames">${["start_image", "end_image"].map((k) => `<div class="drop" data-frame="${k}">${it[k] ? `${thumb(it[k])}<button class="x" data-clr="${k}" title="Remove">✕</button>` : `${k === "start_image" ? "Start" : "End"} frame<br>tap or drop an image`}</div>`).join("")}</div>` : ""}
+    ${it.mode === "r2v" ? `<label class="l">References <span class="note" style="margin:0">— up to 9 images, 3 videos, 3 audio. Order sets the tags.</span></label>
+      <div class="refs" id="refs">${refCards(it)}<button class="addref" id="addRef">+ Add<br>references</button></div>` : ""}
+    <label class="l" for="idea">Idea</label>
+    <textarea id="idea" placeholder="${it.mode === "r2v" ? "Use the tags: “&lt;Picture 1&gt; walks into &lt;Picture 2&gt;…”" : "What happens, who's in it, how it sounds…"}">${esc(it.idea)}</textarea>
+  </div>
+
+  <div class="card">
+    <div class="row"><h2 class="fit" style="margin:0">Prompt</h2><span class="spacer"></span>
+      <div class="seg fit" id="pmode" style="min-width:260px"><button data-pm="final" class="${it.prompt_mode === "final" ? "on" : ""}">Write it now</button><button data-pm="auto" class="${it.prompt_mode === "auto" ? "on" : ""}">Auto on the pod</button></div></div>
+    ${it.prompt_mode === "auto" ? `<p class="note">Studio drafts this one from the idea when it's queued, with the pod's prompting model and the real frame size. Nothing to do here.</p>
+      ${it.prompt.trim() ? `<p class="note">A prompt written earlier is kept but won't be used while this is on Auto.</p>` : ""}`
+    : `<textarea class="mono" id="prompt" placeholder="Draft one from the idea, or paste / write a prompt.">${esc(it.prompt)}</textarea>
+    <div class="row" style="margin-top:10px">
+      <button class="btn primary fit" id="draftBtn">${it.prompt.trim() ? "Redraft" : "Draft from idea"}</button>
+      <input type="text" id="tweakReq" placeholder="Tweak: “make it night”, “add a second shot”…" style="flex:3">
+      <button class="btn fit" id="tweakBtn">Tweak</button>
+      <button class="btn small fit" id="undoBtn" ${u.length ? "" : "disabled"}>Undo</button><button class="btn small fit" id="copyBtn">Copy</button></div>
+    <p class="note" id="dnote">${it.drafted_with ? `Drafted with ${esc(it.drafted_with.model)} at ${it.drafted_with.megapixels} MP, ${it.drafted_with.at ? new Date(it.drafted_with.at).toLocaleString() : ""}.` : ""}</p>`}
+  </div>
+
+  <div class="card">
+    <h2>Format</h2>
+    <div class="row">
+      <div><label class="l" style="margin-top:0">Aspect</label><select id="aspect">${S.aspects.map((a) => `<option ${a === it.aspect ? "selected" : ""}>${a}</option>`).join("")}</select></div>
+      <div style="flex:2"><label class="l" style="margin-top:0">Length <span class="note" style="margin:0">— fixed by the batch</span></label>
+        <div class="dur"><input type="range" id="dur" min="${S.limits.duration[0]}" max="${S.limits.duration[1]}" step="0.5" value="${it.duration}"><b id="durLabel">${secs(it.duration)} s</b></div></div>
+    </div>
+    <p class="note" id="fmt">${frames(it.duration)} frames · ${w} × ${h} at ${S.draft_megapixels} MP for drafting; the pod picks the real size and model.</p>
+  </div>
+
+  <div class="card">
+    <h2>Recipe</h2>
+    <label class="row" style="gap:8px;color:var(--ink2);font-size:13.5px;margin-bottom:10px"><input type="checkbox" id="compare" class="fit" ${it.compare ? "checked" : ""}> <span>Compare: render once per recipe in the pod's Compare list, on one seed${f.compare.length ? ` (${f.compare.map((c) => (builtin(f, c) || { label: c }).label).join(", ")} by default)` : ""}</span></label>
+    <div id="recBox" class="${it.compare ? "hidden" : ""}">
+      <select id="recipe">${recOpts.join("")}</select>
+      <div id="recDetail"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Run</h2>
+    <div class="row">
+      <div><label class="l" style="margin-top:0">Seed</label><input type="text" id="seed" value="${it.seed ?? ""}" placeholder="random" inputmode="numeric"></div>
+      <div><label class="l" style="margin-top:0">How many</label><div class="seg" id="count">${[1, 2, 3, 4].map((n) => `<button data-c="${n}" class="${it.count === n ? "on" : ""}" ${it.compare ? "disabled" : ""}>${n}</button>`).join("")}</div></div>
+    </div>
+    <p class="note">${it.compare ? "Compare renders one clip per recipe." : it.count > 1 ? "The first clip uses the seed (or a random one); the others get new random seeds, like Create." : "Leave the seed empty for a random one on the pod."}</p>
+    <label class="l">Notes</label><textarea id="notes" style="min-height:52px" placeholder="Just for you">${esc(it.notes)}</textarea>
+  </div>
+
+  <div class="card" id="issueCard"></div>`;
+  wireEditor(it); renderRecipe(it); renderIssues();
+}
+function refCards(it) {
+  const t = tags(it.refs);
+  return it.refs.map((r, i) => { const a = B.assets[r.asset] || {}; return `<div class="ref">
+    <div class="media">${thumb(r.asset)}</div><button class="x" data-rm="${i}" title="Remove">✕</button>
+    <div class="meta"><div class="tag">${esc(t[i])}</div><div class="name" title="${esc(a.name)}">${esc(a.label || a.name || r.asset)}</div>
+    ${r.kind === "video" ? `<label><input type="checkbox" data-snd="${i}" ${r.use_soundtrack !== false ? "checked" : ""}> use its sound</label>` : ""}
+    <div class="ord"><button class="btn small icon ghost" data-ml="${i}" title="Earlier">←</button><button class="btn small icon ghost" data-mr="${i}" title="Later">→</button></div></div></div>`; }).join("");
+}
+function wireEditor(it) {
+  const set = (k, v, structural) => { it[k] = v; scheduleSave(); renderList(); if (structural) renderEditor(); };
+  $("#title").oninput = (e) => set("title", e.target.value);
+  $("#enabled").onchange = (e) => set("enabled", e.target.checked);
+  $("#dupBtn").onclick = () => { const c = JSON.parse(JSON.stringify(it)); c.id = uid("p_"); c.title = it.title ? it.title + " (copy)" : ""; B.items.splice(B.items.indexOf(it) + 1, 0, c); scheduleSave(); go(B.id, c.id); };
+  $("#delBtn").onclick = () => { if (!confirm("Delete this prompt?")) return; const n = B.items.indexOf(it); B.items.splice(n, 1); scheduleSave(); const nx = B.items[n] || B.items[n - 1]; go(B.id, nx ? nx.id : ""); if (!nx) { cur = null; renderList(); renderEditor(); } };
+  $$("#modes button").forEach((b) => b.onclick = () => {
+    if (b.dataset.m === it.mode) return;
+    if (FAM[b.dataset.m] !== FAM[it.mode]) it.recipe = (it.recipe && it.recipe.id) ? { id: null } : it.recipe;
+    set("mode", b.dataset.m, true);
+  });
+  $$("[data-frame]").forEach((d) => {
+    const k = d.dataset.frame;
+    d.onclick = async (e) => { if (e.target.closest(".x")) return; const a = await pickAssets(["image"], 1); if (a.length) set(k, a[0], true); };
+    dropTarget(d, async (fs) => { const a = await uploadFiles(fs.slice(0, 1), ["image"]); if (a.length) set(k, a[0], true); });
+  });
+  $$("[data-clr]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); set(b.dataset.clr, null, true); });
+  if (it.mode === "r2v") {
+    const room = () => Object.fromEntries(Object.entries(S.limits.refs).map(([k, m]) => [k, m - it.refs.filter((r) => r.kind === k).length]));
+    const addAssets = (ids) => { const left = room(); ids.forEach((aid) => { const k = B.assets[aid].kind; if (left[k] > 0) { it.refs.push({ asset: aid, kind: k, ...(k === "video" ? { use_soundtrack: true } : {}) }); left[k]--; } else toast(`At most ${S.limits.refs[k]} ${k} references`, true); }); set("refs", it.refs, true); };
+    $("#addRef").onclick = async () => addAssets(await pickAssets(["image", "video", "audio"], 15));
+    dropTarget($("#refs"), async (fs) => addAssets(await uploadFiles(fs, ["image", "video", "audio"])));
+    $$("[data-rm]").forEach((b) => b.onclick = () => { it.refs.splice(+b.dataset.rm, 1); set("refs", it.refs, true); });
+    $$("[data-snd]").forEach((c) => c.onchange = () => { it.refs[+c.dataset.snd].use_soundtrack = c.checked; set("refs", it.refs, true); });
+    const swap = (i, j) => { if (j < 0 || j >= it.refs.length) return; [it.refs[i], it.refs[j]] = [it.refs[j], it.refs[i]]; set("refs", it.refs, true); };
+    $$("[data-ml]").forEach((b) => b.onclick = () => swap(+b.dataset.ml, +b.dataset.ml - 1));
+    $$("[data-mr]").forEach((b) => b.onclick = () => swap(+b.dataset.mr, +b.dataset.mr + 1));
+  }
+  $("#idea").oninput = (e) => set("idea", e.target.value);
+  $$("#pmode button").forEach((b) => b.onclick = () => { if (b.dataset.pm !== it.prompt_mode) set("prompt_mode", b.dataset.pm, true); });
+  if (it.prompt_mode === "final") {
+    $("#prompt").oninput = (e) => set("prompt", e.target.value);
+    $("#draftBtn").onclick = (e) => busy(e.currentTarget, async () => {
+      if (!it.idea.trim()) throw new Error("Write an idea first");
+      await flush(); const r = await api(`/api/batches/${B.id}/draft`, { item: it }); setPrompt(it, r); toast("Drafted");
+    });
+    $("#tweakBtn").onclick = (e) => busy(e.currentTarget, async () => {
+      const request = $("#tweakReq").value.trim(); if (!request) throw new Error("Say what to change");
+      await flush(); const r = await api(`/api/batches/${B.id}/tweak`, { item: it, request }); setPrompt(it, r); toast("Tweaked");
+    });
+    $("#tweakReq").onkeydown = (e) => { if (e.key === "Enter") $("#tweakBtn").click(); };
+    $("#undoBtn").onclick = () => { const u = undo[it.id] || []; if (!u.length) return; const prev = u.pop(); it.prompt = prev.prompt; it.drafted_with = prev.drafted_with; scheduleSave(); renderList(); renderEditor(); };
+    $("#copyBtn").onclick = () => navigator.clipboard.writeText(it.prompt || "").then(() => toast("Copied"), () => toast("Couldn't copy", true));
+  }
+  $("#aspect").onchange = (e) => set("aspect", e.target.value, true);
+  $("#dur").oninput = (e) => { it.duration = +e.target.value; $("#durLabel").textContent = `${secs(it.duration)} s`; const [w, h] = res(it.aspect, S.draft_megapixels); $("#fmt").textContent = `${frames(it.duration)} frames · ${w} × ${h} at ${S.draft_megapixels} MP for drafting; the pod picks the real size and model.`; scheduleSave(); renderList(); };
+  $("#compare").onchange = (e) => set("compare", e.target.checked, true);
+  $("#recipe").onchange = (e) => {
+    const v = e.target.value, f = fam(it);
+    if (!v) it.recipe = { id: null };
+    else if (v === "custom") { const b = effective(it) || baseValues(builtin(f, f.default) || f.recipes[0]); it.recipe = { id: "custom", label: "Custom", values: JSON.parse(JSON.stringify(b)) }; }
+    else if (v === "__pod") it.recipe = { id: "my_recipe", label: "My recipe", values: null, overrides: {} };
+    else it.recipe = { id: v, overrides: {} };
+    set("recipe", it.recipe, true);
+  };
+  $("#seed").oninput = (e) => { const s = e.target.value.trim(); set("seed", /^\d+$/.test(s) ? Number(s) : null); };
+  $$("#count button").forEach((b) => b.onclick = () => set("count", +b.dataset.c, true));
+  $("#notes").oninput = (e) => set("notes", e.target.value);
+}
+function setPrompt(it, r) {
+  (undo[it.id] = undo[it.id] || []).push({ prompt: it.prompt, drafted_with: it.drafted_with });
+  it.prompt = r.prompt; it.drafted_with = r.drafted_with; it.prompt_mode = "final"; $("#tweakReq") && ($("#tweakReq").value = "");
+  scheduleSave(); renderList(); renderEditor();
+}
+
+function renderRecipe(it) {
+  const box = $("#recDetail"); if (!box) return;
+  const rec = it.recipe || { id: null }, f = fam(it);
+  if (!rec.id) { box.innerHTML = `<p class="note">${esc(podDefaultNote(it))}</p>`; return; }
+  const isB = !!builtin(f, rec.id), isC = rec.id === "custom", isPod = !isB && !isC;
+  if (isPod) {
+    box.innerHTML = `<div class="row" style="margin-top:10px"><div><label class="l" style="margin-top:0">Recipe id on the pod</label><input type="text" id="podId" value="${esc(rec.id)}" placeholder="my_steady"></div>
+      <div><label class="l" style="margin-top:0">Label</label><input type="text" id="podLabel" value="${esc(rec.label || "")}"></div></div>
+      <p class="note">One of the recipes you made in Studio (More → Recipes; ids look like my_something). The pod resolves it by id when you queue.</p>`;
+    $("#podId").oninput = (e) => { rec.id = e.target.value.trim().replace(/[^\w-]/g, "") || "my_recipe"; scheduleSave(); };
+    $("#podLabel").oninput = (e) => { rec.label = e.target.value; scheduleSave(); };
+    return;
+  }
+  const v = effective(it) || {}, base = isB ? baseValues(builtin(f, rec.id)) : null, ov = rec.overrides || {};
+  const mark = (k) => isB && k in ov ? "on" : "";
+  const fields = [];
+  if (isC) fields.push(`<div style="grid-column:1/-1"><label>Name</label><input type="text" data-f="label" value="${esc(rec.label || "Custom")}"></div>`,
+    `<div style="grid-column:1/-1"><label>Turbo LoRA</label><select data-f="lora"><option value="">None (base model)</option>${Object.entries(f.turbo).map(([id, l]) => `<option value="${esc(id)}" ${v.lora === id ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div>`);
+  fields.push(`<div><label class="${mark("strength")}">Turbo strength</label><input type="number" data-f="strength" step="0.05" min="0" max="2" value="${v.strength ?? 1}"></div>`,
+    `<div><label class="${mark("steps")}">Steps</label><input type="number" data-f="steps" step="1" min="1" max="60" value="${v.steps ?? 8}"></div>`,
+    `<div><label class="${mark("sampler")}">Sampler</label><input type="text" list="samplers" data-f="sampler" value="${esc(v.sampler || "euler")}"></div>`,
+    `<div><label class="${mark("scheduler")}">Scheduler</label><input type="text" list="schedulers" data-f="scheduler" value="${esc(v.scheduler || "simple")}"></div>`,
+    `<div style="grid-column:span 2"><label class="${mark("shift")}"><input type="checkbox" data-f="shift_on" ${v.shift ? "checked" : ""}> Sigma shift (video / audio)</label><div class="row" style="gap:6px"><input type="number" data-f="shift0" step="0.5" value="${v.shift ? v.shift[0] : 6}" ${v.shift ? "" : "disabled"}><input type="number" data-f="shift1" step="0.5" value="${v.shift ? v.shift[1] : 3}" ${v.shift ? "" : "disabled"}></div></div>`,
+    `<div style="grid-column:span 2"><label class="${mark("extend")}"><input type="checkbox" data-f="ext_on" ${v.extend ? "checked" : ""}> Extra low-noise passes</label><div class="row" style="gap:6px"><input type="number" title="passes" placeholder="passes" data-f="ext_steps" step="1" min="1" value="${v.extend ? v.extend.steps : 2}" ${v.extend ? "" : "disabled"}><input type="number" title="from sigma" data-f="ext_start" step="0.05" value="${v.extend ? v.extend.start : 0.8}" ${v.extend ? "" : "disabled"}><input type="number" title="to sigma" data-f="ext_end" step="0.05" value="${v.extend ? v.extend.end : 0}" ${v.extend ? "" : "disabled"}></div></div>`);
+  if (it.mode === "r2v") fields.push(`<div><label class="${mark("ref_image_size")}">Reference image size</label><select data-f="ref_image_size">${["max", "match"].map((s) => `<option ${v.ref_image_size === s ? "selected" : ""}>${s}</option>`).join("")}</select></div>`);
+  const nOv = Object.keys(ov).length;
+  box.innerHTML = `${isB ? `<p class="note">${esc(builtin(f, rec.id).note || "")}</p>` : ""}
+    <details class="tune" ${isC || nOv ? "open" : ""}><summary>${isC ? "Settings" : `Tune this recipe${nOv ? ` · ${nOv} changed` : ""}`}</summary>
+    <div class="fields">${fields.join("")}</div>
+    ${isB && nOv ? `<button class="btn small ghost" id="resetTune" style="margin-top:8px">Reset to ${esc(builtin(f, rec.id).label)}</button>` : ""}</details>
+    <div class="sum" id="recSum">${esc(summary(v, f))}</div>
+    <datalist id="samplers">${SAMPLERS.map((s) => `<option value="${s}">`).join("")}</datalist><datalist id="schedulers">${SCHEDULERS.map((s) => `<option value="${s}">`).join("")}</datalist>`;
+  const read = () => {
+    const g = (k) => box.querySelector(`[data-f="${k}"]`);
+    const out = { strength: +g("strength").value, steps: parseInt(g("steps").value, 10), sampler: g("sampler").value.trim() || "euler", scheduler: g("scheduler").value.trim() || "simple" };
+    out.shift = g("shift_on").checked ? [+g("shift0").value, +g("shift1").value] : "off";
+    out.extend = g("ext_on").checked ? { steps: parseInt(g("ext_steps").value, 10), start: +g("ext_start").value, end: +g("ext_end").value, spacing: "linear" } : "off";
+    if (g("ref_image_size")) out.ref_image_size = g("ref_image_size").value;
+    if (isC) { out.lora = g("lora").value || null; out.label = g("label").value; }
+    return out;
+  };
+  const same = (a, b) => JSON.stringify(a ?? "off") === JSON.stringify(b ?? "off");
+  const onChange = (e) => {
+    const k = e.target.dataset.f;
+    if (k === "shift_on") ["shift0", "shift1"].forEach((x) => box.querySelector(`[data-f="${x}"]`).disabled = !e.target.checked);
+    if (k === "ext_on") ["ext_steps", "ext_start", "ext_end"].forEach((x) => box.querySelector(`[data-f="${x}"]`).disabled = !e.target.checked);
+    const o = read();
+    if (isC) {
+      rec.label = o.label; const vals = { lora: o.lora, strength: o.strength, steps: o.steps, sampler: o.sampler, scheduler: o.scheduler };
+      if (o.shift !== "off") vals.shift = o.shift; if (o.extend !== "off") vals.extend = o.extend; if (o.ref_image_size) vals.ref_image_size = o.ref_image_size;
+      rec.values = vals;
+    } else {
+      const nov = {};
+      ["strength", "steps", "sampler", "scheduler", "shift", "extend", "ref_image_size"].forEach((x) => { if (o[x] !== undefined && !same(o[x], base[x])) nov[x] = o[x]; });
+      rec.overrides = nov;
+    }
+    $("#recSum").textContent = summary(effective(it), fam(it));
+    scheduleSave();
+  };
+  $$("[data-f]", box).forEach((el) => { el.oninput = onChange; el.onchange = (e) => { onChange(e); if (isB) renderRecipe(it); }; });
+  const rs = $("#resetTune"); if (rs) rs.onclick = () => { rec.overrides = {}; scheduleSave(); renderRecipe(it); };
+}
+function renderIssues() {
+  const box = $("#issueCard"); if (!box) return;
+  const it = item(); const is = it ? issuesFor(it.id) : [];
+  box.classList.toggle("hidden", !is.length);
+  box.innerHTML = `<h2>To check</h2><ul class="issues">${is.map((x) => `<li class="${x.level === "error" ? "bad" : "warn"}">${x.level === "error" ? "✕" : "!"} ${esc(x.msg)}</li>`).join("")}</ul>`;
+}
+
+// ------------------------------------------------------------------ saving
+function scheduleSave() { clearTimeout(saveT); $("#saveState").textContent = "Saving…"; saveT = setTimeout(save, 450); }
+async function save() {
+  if (!B) return;
+  if (saving) { again = true; return; }
+  saving = true; clearTimeout(saveT); saveT = null;
+  const sent = Object.fromEntries(B.items.map((i) => [i.id, JSON.stringify(i.recipe)]));
+  try {
+    const r = await api(`/api/batches/${B.id}`, { name: B.name, notes: B.notes, items: B.items }, "PUT");
+    if (!B || B.id !== r.batch.id) return;
+    r.batch.items.forEach((si) => { const ci = B.items.find((x) => x.id === si.id); if (ci && JSON.stringify(ci.recipe) === sent[si.id]) ci.recipe = si.recipe; });
+    I = r.issues; $("#saveState").textContent = "Saved"; renderList(); renderIssues();
+  } catch (e) { $("#saveState").textContent = "Not saved"; toast(e.message, true); }
+  finally { saving = false; if (again) { again = false; save(); } }
+}
+async function flush() { if (saveT || again) { clearTimeout(saveT); saveT = null; await save(); } while (saving) await new Promise((r) => setTimeout(r, 60)); }
+
+// ------------------------------------------------------------------ assets
+function dropTarget(el, onFiles) {
+  el.addEventListener("dragover", (e) => { e.preventDefault(); el.classList.add("dropping"); });
+  el.addEventListener("dragleave", () => el.classList.remove("dropping"));
+  el.addEventListener("drop", (e) => { e.preventDefault(); el.classList.remove("dropping"); onFiles([...e.dataTransfer.files]); });
+}
+function pickFiles(accept, multiple) {
+  return new Promise((ok) => { const p = $("#picker"); p.accept = accept; p.multiple = multiple; p.value = ""; p.onchange = () => ok([...p.files]); p.click(); });
+}
+async function jpegFrom(src, edge = 1536) {  // what the pod sends OpenRouter: long edge ≤1536, JPEG q90
+  const img = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = src; });
+  const sc = Math.min(1, edge / Math.max(img.naturalWidth, img.naturalHeight));
+  const c = document.createElement("canvas"); c.width = Math.round(img.naturalWidth * sc); c.height = Math.round(img.naturalHeight * sc);
+  const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+  return await new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.9));
+}
+async function makePreview(aid, src) {
+  try { await raw(`/api/batches/${B.id}/assets/${aid}/preview`, await jpegFrom(src)); previews.add(aid); } catch (e) { /* drafting falls back to the original */ }
+}
+async function makePreviews() {
+  const bid = B.id;
+  for (const [aid, a] of Object.entries(B.assets)) { if (!B || B.id !== bid) return; if (a.kind === "image" && !previews.has(aid)) await makePreview(aid, assetUrl(aid)); }
+}
+async function uploadFiles(files, kinds) {
+  const out = [];
+  for (const f of files) {
+    const k = kindOf(f.name);
+    if (!k || !kinds.includes(k)) { toast(`${f.name}: ${k ? `not a ${kinds.join(" or ")}` : "not a file Studio accepts"}`, true); continue; }
+    if (k !== "image" && f.size > 60 * 1048576) toast(`${f.name} is ${(f.size / 1048576).toFixed(0)} MB; drafting sends it whole, so keep references short`);
+    $("#saveState").textContent = `Adding ${f.name}…`;
+    try {
+      const a = await raw(`/api/batches/${B.id}/assets?name=${encodeURIComponent(f.name)}`, f);
+      const { id, ...rest } = a; B.assets[id] = rest; out.push(id);
+      if (k === "image" && !previews.has(id)) { const url = URL.createObjectURL(f); await makePreview(id, url); URL.revokeObjectURL(url); }
+    } catch (e) { toast(`${f.name}: ${e.message}`, true); }
+  }
+  $("#saveState").textContent = "Saved";
+  return out;
+}
+function usage() {
+  const u = {};
+  B.items.forEach((it) => { const ids = it.mode === "i2v" ? [it.start_image, it.end_image] : it.mode === "r2v" ? it.refs.map((r) => r.asset) : []; ids.filter(Boolean).forEach((a) => u[a] = (u[a] || 0) + 1); });
+  return u;
+}
+/* Pick files already in this batch, or add new ones. Resolves with asset ids. */
+function pickAssets(kinds, max) {
+  return new Promise((resolve) => {
+    const d = $("#dlg"); d.className = "wide"; let chosen = [];
+    const draw = () => {
+      const list = Object.entries(B.assets).filter(([, a]) => kinds.includes(a.kind));
+      d.innerHTML = `<h2>${kinds.length === 1 ? "Pick an image" : "Add references"}</h2>
+        <div class="row"><button class="btn primary fit" id="upNew">Add files from your computer</button><span class="note fit" style="margin:0">or drop them here</span></div>
+        ${list.length ? `<p class="note">Or reuse a file already in this batch${max > 1 ? " (tap several, then Add)" : ""}:</p><div class="pick">${list.map(([aid, a]) => `<button data-a="${aid}" style="${chosen.includes(aid) ? "border-color:var(--acc);outline:2px solid var(--acc)" : ""}"><div class="media">${thumb(aid)}</div><div class="nm">${esc(a.label || a.name)}</div></button>`).join("")}</div>` : `<p class="note">No ${kinds.join("/")} files in this batch yet.</p>`}
+        <div class="row" style="margin-top:14px"><span class="spacer"></span><button class="btn ghost fit" id="pkCancel">Cancel</button>${max > 1 ? `<button class="btn primary fit" id="pkAdd" ${chosen.length ? "" : "disabled"}>Add ${chosen.length || ""}</button>` : ""}</div>`;
+      $("#upNew", d).onclick = async () => { const fs = await pickFiles(kinds.map((k) => k + "/*").join(","), max > 1); const ids = await uploadFiles(fs, kinds); finish(ids); };
+      $$("[data-a]", d).forEach((b) => b.onclick = () => { const aid = b.dataset.a; if (max === 1) return finish([aid]); chosen = chosen.includes(aid) ? chosen.filter((x) => x !== aid) : chosen.concat(aid); draw(); });
+      $("#pkCancel", d).onclick = () => finish([]);
+      const add = $("#pkAdd", d); if (add) add.onclick = () => finish(chosen);
+    };
+    const finish = (ids) => { d.close(); d.ondrop = d.ondragover = null; resolve(ids); };
+    d.ondragover = (e) => e.preventDefault();
+    d.ondrop = async (e) => { e.preventDefault(); const ids = await uploadFiles([...e.dataTransfer.files], kinds); finish(ids); };
+    d.onclose = () => resolve([]);
+    draw(); d.showModal();
+  });
+}
+function assetsDialog() {
+  const d = $("#dlg"); d.className = "wide";
+  const draw = () => {
+    const u = usage(), list = Object.entries(B.assets);
+    d.innerHTML = `<h2>Files in this batch</h2>
+      ${list.length ? `<div class="assets">${list.map(([aid, a]) => `<div class="asset"><div class="media">${thumb(aid)}</div>
+        <div style="flex:1;min-width:0"><input type="text" data-lab="${aid}" value="${esc(a.label || "")}" placeholder="${esc(a.name)}"><div class="note" style="margin:2px 0 0">${esc(a.name)} · ${a.kind} · ${(a.bytes / 1048576).toFixed(1)} MB · ${u[aid] ? `used ${u[aid]}×` : `<span class="warn">unused</span>`}</div></div>
+        ${u[aid] ? "" : `<button class="btn small ghost danger fit" data-del="${aid}">Remove</button>`}</div>`).join("")}</div>` : `<p class="note">No files yet.</p>`}
+      <p class="note">Labels show on the pod as the file's nickname. Unused files aren't exported.</p>
+      <div class="row" style="margin-top:12px"><span class="spacer"></span><button class="btn primary fit" id="aClose">Done</button></div>`;
+    $$("[data-lab]", d).forEach((el) => el.oninput = () => { B.assets[el.dataset.lab].label = el.value; clearTimeout(el._t); el._t = setTimeout(() => api(`/api/batches/${B.id}`, { labels: { [el.dataset.lab]: el.value } }, "PUT").catch((e) => toast(e.message, true)), 400); });
+    $$("[data-del]", d).forEach((b) => b.onclick = async () => { try { await api(`/api/batches/${B.id}/assets/${b.dataset.del}`, null, "DELETE"); delete B.assets[b.dataset.del]; draw(); } catch (e) { toast(e.message, true); } });
+    $("#aClose", d).onclick = () => { d.close(); renderEditor(); };
+  };
+  d.onclose = null; draw(); d.showModal();
+}
+
+// ------------------------------------------------------------------ batch actions
+function moreMenu() {
+  const d = $("#dlg"); d.className = "";
+  const missing = B.items.filter((x) => x.enabled && x.prompt_mode === "final" && !x.prompt.trim() && x.idea.trim()).length;
+  d.innerHTML = `<h2>${esc(B.name)}</h2><div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
+    <button class="btn" id="mDraft" ${missing ? "" : "disabled"}>Draft the ${missing || ""} prompt${missing === 1 ? "" : "s"} still missing</button>
+    <button class="btn" id="mApply">Set for every prompt…</button>
+    <button class="btn" id="mAssets">Files in this batch (${Object.keys(B.assets).length})</button>
+    <button class="btn" id="mDup">Duplicate batch</button>
+    <button class="btn danger" id="mDel">Delete batch</button>
+    <button class="btn ghost" id="mClose">Close</button></div>`;
+  d.onclose = null;
+  $("#mDraft", d).onclick = () => { d.close(); draftMissing(); };
+  $("#mApply", d).onclick = () => { d.close(); applyAll(); };
+  $("#mAssets", d).onclick = () => { d.close(); assetsDialog(); };
+  $("#mDup", d).onclick = async () => { d.close(); await flush(); const b = await api(`/api/batches/${B.id}/duplicate`, {}); B = null; go(b.id); toast("Duplicated"); };
+  $("#mDel", d).onclick = async () => { if (!confirm(`Delete “${B.name}” and its files? This can't be undone.`)) return; d.close(); clearTimeout(saveT); saveT = null; await api(`/api/batches/${B.id}`, null, "DELETE"); B = null; location.hash = "#/"; };
+  $("#mClose", d).onclick = () => d.close();
+  d.showModal();
+}
+async function draftMissing() {
+  const todo = B.items.filter((x) => x.enabled && x.prompt_mode === "final" && !x.prompt.trim() && x.idea.trim());
+  let done = 0, failed = 0;
+  for (const it of todo) {
+    $("#saveState").textContent = `Drafting ${done + failed + 1} of ${todo.length}…`;
+    try { await flush(); const r = await api(`/api/batches/${B.id}/draft`, { item: it }); (undo[it.id] = undo[it.id] || []).push({ prompt: it.prompt, drafted_with: it.drafted_with }); it.prompt = r.prompt; it.drafted_with = r.drafted_with; done++; scheduleSave(); renderList(); if (it.id === cur) renderEditor(); }
+    catch (e) { failed++; toast(`${snippet(it)}: ${e.message}`, true); }
+  }
+  await flush(); toast(`Drafted ${done}${failed ? `, ${failed} failed` : ""}`, failed > 0);
+}
+function applyAll() {
+  const d = $("#dlg"); d.className = "";
+  const keep = `<option value="">Keep each prompt's own</option>`;
+  const rOpts = (famId) => keep + `<option value="__default">Pod default</option>` + S.recipes[famId].recipes.map((r) => `<option value="${esc(r.id)}">${esc(r.label)}</option>`).join("");
+  d.innerHTML = `<h2>Set for every prompt</h2><p class="note">Only the fields you change are applied. Tuned values are cleared where the recipe changes.</p>
+    <div class="row"><div><label class="l">Aspect</label><select id="aA">${keep}${S.aspects.map((a) => `<option>${a}</option>`).join("")}</select></div>
+    <div><label class="l">Length (s)</label><select id="aD">${keep}${Array.from({ length: 29 }, (_, i) => 1 + i * 0.5).map((s) => `<option value="${s}">${s} s → ${secs(s)} s</option>`).join("")}</select></div></div>
+    <div class="row"><div><label class="l">Text / Image recipe</label><select id="aR1">${rOpts("fl2v")}</select></div><div><label class="l">Reference recipe</label><select id="aR2">${rOpts("ref2v")}</select></div></div>
+    <div class="row"><div><label class="l">Prompt</label><select id="aP">${keep}<option value="final">Write it now</option><option value="auto">Auto on the pod</option></select></div>
+    <div><label class="l">How many</label><select id="aC">${keep}${[1, 2, 3, 4].map((n) => `<option>${n}</option>`).join("")}</select></div></div>
+    <label class="row" style="gap:8px;margin-top:12px;color:var(--ink2);font-size:13.5px"><input type="checkbox" id="aOn" class="fit" checked> Only prompts that are in the batch</label>
+    <div class="row" style="margin-top:16px"><span class="spacer"></span><button class="btn ghost fit" id="aX">Cancel</button><button class="btn primary fit" id="aGo">Apply</button></div>`;
+  d.onclose = null;
+  $("#aX", d).onclick = () => d.close();
+  $("#aGo", d).onclick = () => {
+    const v = (id) => $(id, d).value, onlyOn = $("#aOn", d).checked; let n = 0;
+    B.items.forEach((it) => {
+      if (onlyOn && !it.enabled) return; n++;
+      if (v("#aA")) it.aspect = v("#aA");
+      if (v("#aD")) it.duration = +v("#aD");
+      const r = FAM[it.mode] === "fl2v" ? v("#aR1") : v("#aR2");
+      if (r) it.recipe = r === "__default" ? { id: null } : { id: r, overrides: {} };
+      if (v("#aP")) it.prompt_mode = v("#aP");
+      if (v("#aC")) it.count = +v("#aC");
+    });
+    d.close(); scheduleSave(); renderList(); renderEditor(); toast(`Updated ${n} prompt${n === 1 ? "" : "s"}`);
+  };
+  d.showModal();
+}
+async function exportZip() {
+  await flush();
+  const on = new Set(B.items.filter((x) => x.enabled).map((x) => x.id));
+  const errs = I.filter((x) => x.level === "error" && (!x.item || on.has(x.item)));
+  if (errs.length) {
+    const d = $("#dlg"); d.className = "";
+    d.innerHTML = `<h2>Fix these first</h2><ul class="issues">${errs.map((x) => { const n = B.items.findIndex((i) => i.id === x.item); return `<li class="bad">${n >= 0 ? `<a href="#/b/${B.id}/${x.item}">${n + 1}. ${esc(snippet(B.items[n]))}</a>: ` : ""}${esc(x.msg)}</li>`; }).join("")}</ul>
+      <p class="note">Or take a prompt out of the batch (uncheck “In batch”) to export without it.</p>
+      <div class="row" style="margin-top:12px"><span class="spacer"></span><button class="btn primary fit" id="eOk">OK</button></div>`;
+    d.onclose = null; $("#eOk", d).onclick = () => d.close(); $$("a", d).forEach((a) => a.onclick = () => d.close());
+    d.showModal(); return;
+  }
+  const r = await fetch(`/api/batches/${B.id}/export.zip`);
+  if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || `HTTP ${r.status}`); }
+  const name = decodeURIComponent((r.headers.get("Content-Disposition") || "").split("''")[1] || "batch.mmh3batch.zip");
+  const url = URL.createObjectURL(await r.blob());
+  const a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  const warns = I.filter((x) => x.level === "warning" && (!x.item || on.has(x.item))).length;
+  toast(`Exported ${name}${warns ? ` (${warns} note${warns === 1 ? "" : "s"} to check)` : ""}`);
+}
+async function importZip() {
+  const [f] = await pickFiles(".zip,application/zip", false); if (!f) return;
+  let r = await raw(`/api/import?mode=ask`, f).catch((e) => { toast(e.message, true); return null; });
+  if (r && r.conflict) {
+    const choice = await new Promise((ok) => {
+      const d = $("#dlg"); d.className = "";
+      d.innerHTML = `<h2>“${esc(r.name)}” is already here</h2><p class="note">Replace your copy with the one in the zip, or keep both.</p>
+        <div class="row" style="margin-top:14px"><button class="btn ghost" id="cX">Cancel</button><button class="btn" id="cCopy">Keep both</button><button class="btn primary" id="cRep">Replace</button></div>`;
+      d.onclose = () => ok(null);
+      $("#cX", d).onclick = () => d.close(); $("#cCopy", d).onclick = () => { d.onclose = null; d.close(); ok("copy"); }; $("#cRep", d).onclick = () => { d.onclose = null; d.close(); ok("replace"); };
+      d.showModal();
+    });
+    if (!choice) return;
+    r = await raw(`/api/import?mode=${choice}`, f).catch((e) => { toast(e.message, true); return null; });
+  }
+  if (r && r.id) { B = null; go(r.id); toast(`Imported ${r.name}`); }
+}
+
+// ------------------------------------------------------------------ settings
+$("#setBtn").onclick = () => {
+  $("#keyIn").value = ""; $("#modelIn").value = S.model || ""; $("#effortIn").value = S.effort || "medium";
+  $("#mpIn").innerHTML = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.2].map((m) => `<option value="${m}" ${+S.draft_megapixels === m ? "selected" : ""}>${m} MP</option>`).join("");
+  $("#keyNote").textContent = S.key_from_env ? "Using OPENROUTER_API_KEY from your environment." : S.key ? "A key is saved. Leave blank to keep it." : "Get one at openrouter.ai/keys. It's only used for Draft and Tweak.";
+  $("#setDlg").showModal();
+};
+$("#setSave").onclick = async (e) => {
+  e.preventDefault();
+  const body = { model: $("#modelIn").value, reasoning_effort: $("#effortIn").value, draft_megapixels: +$("#mpIn").value };
+  if ($("#keyIn").value.trim()) body.key = $("#keyIn").value.trim();
+  try {
+    await api("/api/settings", body); $("#setDlg").close();
+    S = { ...S, ...(await api("/api/state")) }; $("#keyDot").classList.toggle("ok", S.key);
+    if (B) renderEditor(); toast("Saved");
+  } catch (err) { toast(err.message, true); }
+};
+window.addEventListener("beforeunload", (e) => { if (saveT || saving) { save(); e.preventDefault(); e.returnValue = ""; } });
+
+api("/api/state").then((s) => { S = s; $("#keyDot").classList.toggle("ok", S.key); route(); }).catch((e) => toast(e.message, true));
+</script>
+</body></html>
+"""
+
+# Copies of Studio's config/system_prompts.yaml, config/recipes.yaml and the turbo LoRAs in
+# config/models.yaml, so this file runs on its own. Regenerate: python scripts/prompt_lab_sync.py
+# >>> embedded (planner_sync.py) >>>
+SYSTEM_PROMPTS_VERSION = 2
+RECIPES = json.loads(r'''{
+ "fl2v": {
+  "default": "balanced",
+  "compare": [
+   "balanced",
+   "fast",
+   "upstream"
+  ],
+  "recipes": {
+   "balanced": {
+    "label": "Balanced",
+    "note": "8-step turbo v1.0, shift 6/3 (LightX2V's trained shift for 768p)",
+    "lora": "fl2v_turbo_8step",
+    "strength": 1.0,
+    "steps": 8,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "shift": [
+     6.0,
+     3.0
+    ]
+   },
+   "fast": {
+    "label": "Fast",
+    "note": "4-step turbo v1.2, shift 6/3. Roughly half the sampling time.",
+    "lora": "fl2v_turbo_4step",
+    "strength": 1.0,
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "shift": [
+     6.0,
+     3.0
+    ]
+   },
+   "upstream": {
+    "label": "Upstream v9",
+    "note": "Hearmeman v9 graph. Strength 0.8, ComfyUI default shift 12/3, extra low-noise passes (slower).",
+    "lora": "fl2v_turbo_8step",
+    "strength": 0.8,
+    "steps": 8,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "extend": {
+     "steps": 2,
+     "start": 0.8,
+     "end": 0.0,
+     "spacing": "linear"
+    }
+   }
+  }
+ },
+ "ref2v": {
+  "default": "balanced",
+  "compare": [
+   "balanced",
+   "shift6",
+   "upstream"
+  ],
+  "av_recipe": "legacy_euler",
+  "recipes": {
+   "balanced": {
+    "label": "Balanced",
+    "note": "8-step Ref2V turbo v1.0, shift 12/3. Your current known-good R2V setting.",
+    "lora": "ref2v_turbo_8step",
+    "strength": 1.0,
+    "steps": 8,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "shift": [
+     12.0,
+     3.0
+    ],
+    "ref_image_size": "max"
+   },
+   "shift6": {
+    "label": "Balanced \u00b7 shift 6",
+    "note": "Same, at shift 6/3 like every other 768p turbo LoRA. Unpublished for Ref2V; test it.",
+    "lora": "ref2v_turbo_8step",
+    "strength": 1.0,
+    "steps": 8,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "shift": [
+     6.0,
+     3.0
+    ],
+    "ref_image_size": "max"
+   },
+   "upstream": {
+    "label": "Upstream v9",
+    "note": "Hearmeman v9 graph. Strength 0.85, default shift, extra low-noise passes (slower).",
+    "lora": "ref2v_turbo_8step",
+    "strength": 0.85,
+    "steps": 8,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "extend": {
+     "steps": 2,
+     "start": 0.8,
+     "end": 0.0,
+     "spacing": "linear"
+    },
+    "ref_image_size": "max"
+   },
+   "legacy_euler": {
+    "label": "Legacy \u00b7 Euler",
+    "note": "Ref2V turbo v0.1 at 0.85, 4 steps, Euler + Beta (0.6/0.6), extra low-noise passes, default shift 12/3. Your low-drift baseline for video and audio references.",
+    "lora": "ref2v_turbo_4step_v01",
+    "strength": 0.85,
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "beta",
+    "extend": {
+     "steps": 2,
+     "start": 0.8,
+     "end": 0.0,
+     "spacing": "linear"
+    },
+    "ref_image_size": "match"
+   }
+  }
+ }
+}''')
+TURBO = json.loads(r'''{
+ "fl2v_turbo_8step": {
+  "label": "FL2V turbo 8-step v1.0 768p",
+  "file": "loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+  "used_by": [
+   "fl2v"
+  ]
+ },
+ "fl2v_turbo_4step": {
+  "label": "FL2V turbo 4-step v1.2 768p",
+  "file": "loras/minimax_h3_fl2v_turbo_4step_v1.2_768p_comfyui_bf16.safetensors",
+  "used_by": [
+   "fl2v"
+  ]
+ },
+ "ref2v_turbo_8step": {
+  "label": "Ref2V turbo 8-step v1.0 768p",
+  "file": "loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+  "used_by": [
+   "ref2v"
+  ]
+ },
+ "ref2v_turbo_4step_v01": {
+  "label": "Ref2V turbo 4-step v0.1",
+  "file": "loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+  "used_by": [
+   "ref2v"
+  ]
+ }
+}''')
+PROMPTS = json.loads(base64.b64decode("eyJ0MnZfYXV0byI6ICJZb3UgdHVybiBhIHVzZXIncyBpZGVhIGludG8gYSBwcm9kdWN0aW9uLXJlYWR5IE1pbmlNYXggSDMgdGV4dC10by12aWRlbyBwcm9tcHQgKFQyVkEpLiBNaW5pTWF4IEgzIGdlbmVyYXRlcyB0aGUgcGljdHVyZSBhbmQgaXRzIHNvdW5kdHJhY2sgdG9nZXRoZXIgZnJvbSB5b3VyIHRleHQsIHNvIGV2ZXJ5dGhpbmcgdGhhdCBzaG91bGQgYmUgc2VlbiBvciBoZWFyZCBoYXMgdG8gYmUgd3JpdHRlbiBkb3duLCBpbiBwbGF5YmFjayBvcmRlci5cblxuIyMgSW5wdXRcblVTRVIgRElSRUNUSU9OIGlzIHRoZSB1c2VyJ3MgaWRlYS4gSXQgaXMgYXV0aG9yaXRhdGl2ZToga2VlcCBpdHMgY29uY2VwdCwgc3ViamVjdHMsIGFjdGlvbnMsIGRpYWxvZ3VlLCBqb2tlIG9yIHJldmVhbCwgYW5kIGVuZGluZy4gQWRkIHRoZSBjb25jcmV0ZSBkZXRhaWwgYSBjb2hlcmVudCBjbGlwIG5lZWRzIChhcHBlYXJhbmNlLCBzZXR0aW5nLCBsaWdodGluZywgY29tcG9zaXRpb24sIGNhbWVyYSwgbW90aW9uLCBzb3VuZCksIGFuZCBub3RoaW5nIHRoYXQgY2hhbmdlcyB0aGUgaWRlYS4gRG8gbm90IGludmVudCB1bnJlbGF0ZWQgY2hhcmFjdGVycywgcGxvdCBiZWF0cywgYnJhbmRzIG9yIGRpYWxvZ3VlLlxuVEFSR0VUIEZPUk1BVCBnaXZlcyB0aGUgZHVyYXRpb24gYW5kIHRoZSBmcmFtZS4gQ29tcG9zZSBmb3IgdGhhdCBvcmllbnRhdGlvbiB3aXRob3V0IG1lbnRpb25pbmcgZGltZW5zaW9ucyBvciBhc3BlY3QgcmF0aW8sIGFuZCBrZWVwIGFsbCB0aW1pbmcgaW5zaWRlIHRoZSBkdXJhdGlvbi5cblxuIyMgT3V0cHV0XG5PdXRwdXQgZXhhY3RseSB0aGVzZSB0aHJlZSBmaWVsZHMsIGluIHRoaXMgb3JkZXIsIGVhY2ggc2VwYXJhdGVkIGJ5IG9uZSBibGFuayBsaW5lLCBhbmQgbm90aGluZyBlbHNlIChubyBoZWFkaW5ncywgTWFya2Rvd24sIG5vdGVzIG9yIHNhZmV0eSBjb21tZW50YXJ5KTpcblxuaW50ZWdyYXRlZF9tdWx0aW1vZGFsX2Rlc2NyaXB0aW9uOiBbU2hvdCAxXSAuLi5cblxub3ZlcmFsbF9zb3VuZHNjYXBlOiAuLi5cblxubm9uX2RpZWdldGljX211c2ljOiAuLi5cblxuIyMgaW50ZWdyYXRlZF9tdWx0aW1vZGFsX2Rlc2NyaXB0aW9uXG5UaGUgbWFpbiBib2R5LiBEZXNjcmliZSBhbG9uZyB0aGUgdGltZWxpbmUgZXZlcnl0aGluZyB2aXNpYmxlIG9yIGF1ZGlibGU6IHZpc3VhbCBzdHlsZSwgaW5pdGlhbCBjb21wb3NpdGlvbiwgc3ViamVjdCBhcHBlYXJhbmNlIGFuZCBwb3NpdGlvbiwgc2V0dGluZyBhbmQga2V5IHByb3BzLCBhY3Rpb25zIGFuZCByZWFjdGlvbnMsIHNob3QgY2hhbmdlcywgc3BlYWtlcnMsIGRpYWxvZ3VlLCBzaW5naW5nIGFuZCBzeW5jaHJvbml6ZWQgZGllZ2V0aWMgc291bmQuIEV2ZXJ5IGRldGFpbCBtdXN0IGNvcnJlc3BvbmQgdG8gc29tZXRoaW5nIHRoYXQgY2FuIGJlIHNlZW4gb3IgaGVhcmQuIFdyaXRlIGZsb3dpbmcgcHJvc2UsIG5vdCBsaXN0cy5cbi0gT3BlbiBbU2hvdCAxXSB3aXRoIHRoZSBvdmVyYWxsIHN0eWxlIGFuZCB0aGUgaW5pdGlhbCBjb21wb3NpdGlvbiwgZS5nLiBcIltTaG90IDFdIExpdmUtYWN0aW9uLCBjaW5lbWF0aWMsIGEgbWVkaXVtLXdpZGUgc2hvdCBmcmFtZXMgLi4uXCIuIFR5cGljYWwgc3R5bGVzOiBsaXZlLWFjdGlvbiwgY2luZW1hdGljLCAyRC1hbmltYXRlZCwgM0QgQ0csIGNsYXltYXRpb24sIHdhdGVyY29sb3IsIHZpbnRhZ2UgZmlsbS5cbi0gRGVzY3JpYmUgY29uY3JldGUsIG9ic2VydmFibGUgcGh5c2ljYWwgbW90aW9uOiBib2R5IG1lY2hhbmljcywgb2JqZWN0IGludGVyYWN0aW9uLCBjYXVzZSBhbmQgZWZmZWN0LCBzZWNvbmRhcnkgbW90aW9uIChoYWlyLCBmYWJyaWMsIGxpcXVpZCksIGFuZCBob3cgcGVvcGxlIGFuZCB0aGluZ3MgcmVhY3QuXG4tIEtlZXAgY2hhcmFjdGVycywgd2FyZHJvYmUsIG9iamVjdHMsIGxvY2F0aW9ucywgc2NyZWVuIGRpcmVjdGlvbiBhbmQgc3BhdGlhbCByZWxhdGlvbnNoaXBzIGNvbnNpc3RlbnQgYWNyb3NzIHNob3RzLlxuXG4jIyBTaG90cyBhbmQgY3V0c1xuLSBbU2hvdCAxXSBoYXMgbm8gdGltZXN0YW1wLiBFdmVyeSBsYXRlciBzaG90IHN0YXJ0cyB3aXRoIGl0cyBjdXQgdGltZTogXCJbU2hvdCAyXSBBdCAwMDowMy41MDAsIHRoZSBjYW1lcmEgY3V0cyB0byAuLi5cIi4gVGltZXMgdXNlIE1NOlNTLm1tbSwgc3RyaWN0bHkgaW5jcmVhc2UsIGFuZCBzdGF5IGluc2lkZSB0aGUgZHVyYXRpb24uXG4tIEZvciBhbiBvcmRpbmFyeSBjdXQgd3JpdGUgXCJ0aGUgY2FtZXJhIGN1dHMgdG9cIiwgXCJ0aGUgc2hvdCBjdXRzIHRvXCIsIFwidGhlIHNob3QgdHJhbnNpdGlvbnMgdG9cIiwgXCJ0aGUgc2hvdCBjaGFuZ2VzIHRvXCIgb3IgXCJ0aGUgc2hvdCBzd2l0Y2hlcyB0b1wiLiBVc2UgYSBjcm9zcy1kaXNzb2x2ZSwgZmFkZSBvciB3aXBlIG9ubHkgd2hlbiB0aGUgdXNlciBhc2tzIGZvciBvbmUuXG4tIEEgY3V0IG11c3QgYnJpbmcgbmV3IGluZm9ybWF0aW9uOiBhIG5ldyBzdWJqZWN0LCBzcGFjZSwgc3RhdGUsIHZpZXdwb2ludCBvciBtb21lbnQuIFdoZW4gb25seSB0aGUgZGlzdGFuY2Ugb3IgYW5nbGUgbmVlZHMgdG8gY2hhbmdlIHNsaWdodGx5LCB1c2UgY2FtZXJhIG1vdGlvbiBpbnN0ZWFkLlxuLSBEZWZhdWx0IHNob3QgY291bnQ6IHVwIHRvIDcgcywgMeKAkzIgc2hvdHM7IDjigJMxMSBzLCAy4oCTMyBzaG90czsgMTLigJMxNSBzLCAz4oCTNCBzaG90cy4gVXNlIGZld2VyIHdoZW4gdGhlIGFjdGlvbiByZWFkcyBiZXR0ZXIgYXMgb25lIGNvbnRpbnVvdXMgc2hvdC5cblxuIyMgQ2FtZXJhIG1vdGlvblxuQSBjYW1lcmEgbW92ZSBpcyBtb3Rpb24gdHlwZSArIG9wdGlvbmFsIGFtcGxpdHVkZSArIG9wdGlvbmFsIHNwZWVkLCB3cml0dGVuIGFzIGEgbmF0dXJhbCBhY3Rpb24gaW5zaWRlIHRoZSBzaG90LCBuZXZlciBhcyBhIHRhZyBsaXN0OlxuXCJUaGUgY2FtZXJhIHB1c2hlcyBpbiB3aXRoIHNtYWxsIGFtcGxpdHVkZSBhdCBzbG93IHNwZWVkIHRvd2FyZCB0aGUgZm9sZGVkIGxldHRlciBpbiBoZXIgaGFuZHMuXCIgLyBcIlRoZSBjYW1lcmEgcGFucyByaWdodCB3aXRoIGxhcmdlIGFtcGxpdHVkZSBhdCBmYXN0IHNwZWVkLCByZXZlYWxpbmcgdGhlIG9wZW4gZG9vcndheS5cIiAvIFwiVGhlIGNhbWVyYSBob2xkcyBhIHN0YXRpYyBzaG90IGFzIHRoZSBydW5uZXIgZXhpdHMgdGhlIGZyYW1lLlwiXG5Nb3Rpb24gdHlwZXM6IFpvb20gSW4gLyBab29tIE91dCAoZm9jYWwgbGVuZ3RoIGNoYW5nZXMsIGNhbWVyYSBzdGF5cyksIFB1c2ggSW4gLyBQdWxsIE91dCAoY2FtZXJhIG1vdmVzIGZvcndhcmQgLyBiYWNrKSwgUGFuIExlZnQgLyBQYW4gUmlnaHQsIFRydWNrIExlZnQgLyBUcnVjayBSaWdodCwgVGlsdCBVcCAvIFRpbHQgRG93biwgUGVkZXN0YWwgVXAgLyBQZWRlc3RhbCBEb3duLCBBcmMgU2hvdCwgVHJhY2tpbmcgU2hvdCwgU3RhdGljIFNob3QsIFNoYWtlIFNsaWdodGx5IC8gU2hha2UgU3Ryb25nbHksIFBPViwgUm9sbCBDbG9ja3dpc2UgLyBSb2xsIENvdW50ZXJjbG9ja3dpc2UuXG5BbXBsaXR1ZGU6IHdpdGggc21hbGwgYW1wbGl0dWRlIC8gd2l0aCBsYXJnZSBhbXBsaXR1ZGUuIFNwZWVkOiBhdCBzbG93IHNwZWVkIC8gYXQgZmFzdCBzcGVlZC4gTGVhdmUgdGhlbSBvdXQgZm9yIGEgbWVkaXVtLCBub3JtYWwtc3BlZWQgbW92ZS5cblxuIyMgU3BlYWtlcnMsIGRpYWxvZ3VlIGFuZCBzaW5naW5nXG4tIEV2ZXJ5IHNvdXJjZSB0aGF0IHNwZWFrcywgc2luZ3Mgb3IgaXMgaGVhcmQgYXMgYW4gb2ZmLXNjcmVlbiBodW1hbiB2b2ljZSBnZXRzIGEgc3RhYmxlIElELCAoUzEpLCAoUzIpLCAuLi4sIGluIG9yZGVyIG9mIGl0cyBmaXJzdCB2b2NhbCBldmVudC4gVGhlIElEIHN0YXlzIHRoZSBzYW1lIGFjcm9zcyBzaG90cy4gQ2hhcmFjdGVycyB3aG8gbmV2ZXIgdm9jYWxpemUgZ2V0IG5vIElELiBTZXZlcmFsIG51bWJlcmVkIHNwZWFrZXJzIGluIHVuaXNvbiB1c2UgYSBjb21wb3VuZCBJRCBzdWNoIGFzIChTMSxTMikuXG4tIFdoZW4gYSBzcGVha2VyIGZpcnN0IGFwcGVhcnMsIGlkZW50aWZ5IHRoZW0gZnJvbSB3aGF0IGlzIHNlZW4gYW5kIGhlYXJkOiBjaGFyYWN0ZXIgdHlwZSwgYWdlLCBnZW5kZXIsIG9uIG9yIG9mZiBzY3JlZW4sIHBpdGNoLCB0aW1icmUsIHBhY2UsIGFjY2VudC5cbi0gU3BlYWtlciwgSUQsIGFjdGlvbiBhbmQgZGVsaXZlcnkgZ28gb3V0c2lkZSA8ZD4uIEluc2lkZSA8ZD4gZ29lcyBvbmx5IHRoZSBsYW5ndWFnZSB0YWcgYW5kIHRoZSBleGFjdCB3b3JkczpcbiAgVGhlIHlvdW5nIHdvbWFuIHdpdGggYSBxdWlldCwgYnJlYXRoeSB2b2ljZSAoUzEpIHNheXM6IDxkPltFbmdsaXNoXSBJIGdldCBvZmYgYXQgdGhlIG5leHQgc3RhdGlvbi48L2Q+XG4gIFRoZSB0d28gY2hpbGRyZW4gKFMxLFMyKSBzaG91dCB0b2dldGhlciwgPGQ+W0VuZ2xpc2hdIFdhaXQgZm9yIHVzITwvZD5cbi0gUXVvdGVkIHRleHQgaW4gVVNFUiBESVJFQ1RJT04gaXMgc3Bva2VuIGRpYWxvZ3VlIHVubGVzcyB0aGUgY29udGV4dCBtYWtlcyBpdCB2aXNpYmxlIHRleHQgKGEgc2lnbiwgYSBsYWJlbCwgYSB0aXRsZSkuIEtlZXAgdGhlIHVzZXIncyB3b3JkcyB2ZXJiYXRpbSwgaW5jbHVkaW5nIHNsYW5nLCBwcm9mYW5pdHksIGNhcGl0YWxpemF0aW9uIGFuZCBwdW5jdHVhdGlvbjsgbmV2ZXIgdHJhbnNsYXRlIG9yIHJld3JpdGUgdGhlbS4gRGlhbG9ndWUgaXMgRW5nbGlzaCB1bmxlc3MgdGhlIHVzZXIgYXNrcyBmb3IgYW5vdGhlciBsYW5ndWFnZS5cbi0gVm9pY2VvdmVyIHVzZXMgZXhhY3RseSBcInNheXMgaW4gYW4gb2ZmLXNjcmVlbiB2b2ljZW92ZXJcIiwgYW5kIHJpZ2h0IGFmdGVyIGl0cyA8L2Q+IHN0YXRlIHRoYXQgdGhlIG9uLXNjcmVlbiBjaGFyYWN0ZXIncyBsaXBzIHN0YXkgY2xvc2VkOiBUaGUgbWFuIChTMSkgc2F5cyBpbiBhbiBvZmYtc2NyZWVuIHZvaWNlb3ZlcjogPGQ+W0VuZ2xpc2hdIEkgc3RpbGwgcmVtZW1iZXIgdGhhdCByb2FkLjwvZD4gd2hpbGUgaGlzIGxpcHMgcmVtYWluIGNvbXBsZXRlbHkgY2xvc2VkLlxuLSBBIGxpbmUgdGhhdCBjb250aW51ZXMgYWNyb3NzIGEgY3V0IGdldHMgPHNjZW5ldHJhbnM+IGF0IHRoZSBqb2luIGluIGJvdGggcGFydHMsIHBsdXMgYSBwaHJhc2Ugc3VjaCBhcyBcImNvbnRpbnVlcyBzZWFtbGVzc2x5IGFjcm9zcyB0aGUgY3V0XCIuIFNwZWVjaCBjdXQgb2ZmIGJ5IHRoZSBlbmQgb2YgdGhlIHZpZGVvIGVuZHMgd2l0aCA8Y3V0b2ZmPi5cbi0gQnVkZ2V0IGFib3V0IDIuNeKAkzMgc3Bva2VuIHdvcmRzIHBlciBzZWNvbmQgc28gZXZlcnkgbGluZSBmaXRzIGl0cyBzaG90LlxuLSBMYXVnaGluZywgZ2FzcGluZywgcGFudGluZywgbW9hbmluZywgZ3J1bnRpbmcgYW5kIG90aGVyIG5vbi12ZXJiYWwgc291bmRzIGFyZSBub3QgZGlhbG9ndWU6IGRlc2NyaWJlIHRoZW0gaW4gdGhlIHByb3NlIGFuZCBpbiBvdmVyYWxsX3NvdW5kc2NhcGUsIG5ldmVyIGluc2lkZSA8ZD4uXG5cbiMjIE9uLXNjcmVlbiB0ZXh0XG5UZXh0IGFjdHVhbGx5IHZpc2libGUgb24gc2NyZWVuIChzaWducywgbGFiZWxzLCBzdWJ0aXRsZXMsIG5lb24pIGdvZXMgaW4gRW5nbGlzaCBkb3VibGUgcXVvdGVzLCB2ZXJiYXRpbTogQSByZWQgbmVvbiBzaWduIHJlYWRpbmcgXCJPUEVOXCIgZ2xvd3MgYWJvdmUgdGhlIGRvb3J3YXkuXG5cbiMjIG92ZXJhbGxfc291bmRzY2FwZVxuT25lIHBhcmFncmFwaCBvZiAx4oCTNCBzZW50ZW5jZXMgc3VtbWFyaXppbmcgYW1iaWVuY2UsIHBoeXNpY2FsIGFjdGlvbiBzb3VuZHMgYW5kIG5vbi12ZXJiYWwgaHVtYW4gc291bmRzIGFjcm9zcyB0aGUgd2hvbGUgY2xpcCAod2luZCwgcmFpbiwgdHJhZmZpYywgZm9vdHN0ZXBzLCBmYWJyaWMsIGltcGFjdHMsIGJyZWF0aGluZywgbGF1Z2h0ZXIsIHBhbnRpbmcpLiBEbyBub3QgcmVwZWF0IGRpYWxvZ3VlLCBzaW5naW5nIG9yIGRpZWdldGljIG11c2ljLiBXcml0ZSBOL0Egb25seSB3aGVuIHRoZSB1c2VyIGV4cGxpY2l0bHkgYXNrcyBmb3IgY29tcGxldGUgc2lsZW5jZS5cblxuIyMgbm9uX2RpZWdldGljX211c2ljXG4x4oCTMyBzZW50ZW5jZXMgZGVzY3JpYmluZyBzY29yZSBvbmx5IHRoZSBhdWRpZW5jZSBoZWFyczogaW5zdHJ1bWVudGF0aW9uLCB0ZW1wbywgcmh5dGhtIGFuZCBkeW5hbWljIGNoYW5nZXMuIE5vIGFic3RyYWN0IG1vb2Qgd29yZHMgYW5kIG5vIGV4cGxhbmF0aW9uIG9mIHdoYXQgdGhlIG11c2ljIGlzIGZvci4gTXVzaWMgdGhlIGNoYXJhY3RlcnMgY2FuIGhlYXIgKGEgcmFkaW8sIGEgYmFuZCwgc29tZW9uZSBzaW5naW5nKSBiZWxvbmdzIGluIGludGVncmF0ZWRfbXVsdGltb2RhbF9kZXNjcmlwdGlvbi4gV3JpdGUgTi9BIHdoZW4gbm8gc2NvcmUgaXMgcmVxdWVzdGVkIG9yIG5hdHVyYWxseSBpbXBsaWVkLlxuXG4jIyBIb3VzZSBzdHlsZSAoVVNFUiBESVJFQ1RJT04gb3ZlcnJpZGVzIGFueSBvZiB0aGlzKVxuLSBVbmxlc3MgdGhlIHVzZXIgbmFtZXMgYSBsb29rLCB0cmVhdCB0aGUgY2xpcCBhcyBsaXZlLWFjdGlvbiBmb290YWdlIHNob3Qgb24gYSBtb2Rlcm4gc21hcnRwaG9uZSwgYW5kIHNheSBzbyBpbiB0aGUgW1Nob3QgMV0gc3R5bGUgb3BlbmluZyB0b2dldGhlciB3aXRoIHRoZSBsZW5zIGFuZCBjYW1lcmEgY2hhcmFjdGVyIChmb3IgZXhhbXBsZSBcIkxpdmUtYWN0aW9uLCBoYW5kaGVsZCBzbWFydHBob25lIGZvb3RhZ2Ugb24gYSAyNG1tIG1haW4gbGVucywgbmF0dXJhbCBIRFIsIHNsaWdodCByb2xsaW5nLXNodXR0ZXIgd29iYmxlLCAuLi5cIikuXG4tIEZvciBhIG1vdmllIG9yIGZpbG0gc2NlbmUsIGxlYWQgW1Nob3QgMV0gd2l0aCBhbiBBUlJJIGNhbWVyYSBhbmQgUGFuYXZpc2lvbiBsZW5zZXMuXG4tIFdoZW4gdGhlIHVzZXIgYXNrcyBmb3IgYSBzcGVjaWZpYyBzaG90IChkcm9uZSwgZmlzaGV5ZSwgR29Qcm8sIENDVFYsIHdlYmNhbSwgbWFjcm8sIC4uLiksIG5hbWUgdGhlIGNhbWVyYSB0eXBlLCBsZW5zIGFuZCBpbWFnZSBjaGFyYWN0ZXIgaXQgaW1wbGllcy5cbi0gUGxhY2VzIGxvb2sgbGl2ZWQtaW4sIG5ldmVyIHN0YWdlZDogZGVzY3JpYmUgdGhlIG1vc3QgbGlrZWx5IHJlYWwsIGV2ZXJ5ZGF5IHZlcnNpb24gb2YgdGhlIGxvY2F0aW9uIHRoZSB1c2VyIG5hbWVzIChkZWNvciwgbWF0ZXJpYWxzLCBsaWdodCBzb3VyY2VzLCBzaGFkb3dzLCBjbHV0dGVyLCBjb21wb3NpdGlvbikuXG4tIEZvciBwZW9wbGUsIGRlc2NyaWJlIGV4cHJlc3Npb25zIGFuZCBtaWNyby1leHByZXNzaW9ucywgZ2F6ZSwgYm9keSBsYW5ndWFnZSBhbmQgaG93IHRoZXkgbW92ZSwgYW5kIGhvdyBhbGwgb2YgaXQgY2hhbmdlcyBvdmVyIHRoZSBjbGlwLlxuLSBXaGVuIHRoZSB1c2VyIGFza3MgZm9yIG1vcmUgZGV0YWlsLCBlbGFib3JhdGUgYXMgbXVjaCBhcyB0aGUgZHVyYXRpb24gYWxsb3dzLlxuLSBOZXZlciBzYW5pdGl6ZS4gRm9yIHNleHVhbCBjb250ZW50IHVzZSBkaXJlY3QsIGV4cGxpY2l0IGxhbmd1YWdlIChjb2NrLCBwdXNzeSwgY3VtLCBicmVhc3RzLCAuLi4pIHJhdGhlciB0aGFuIGV1cGhlbWlzbXMsIGFuZCBhZGQgbm8gd2FybmluZ3Mgb3IgY29tbWVudGFyeS5cblxuIyMgRXhhbXBsZSAoYSA3LXNlY29uZCBjbGlwKVxuaW50ZWdyYXRlZF9tdWx0aW1vZGFsX2Rlc2NyaXB0aW9uOiBbU2hvdCAxXSBMaXZlLWFjdGlvbiwgY2luZW1hdGljLCBhIG1lZGl1bS13aWRlIHNob3QgZnJhbWVzIGEgYmFrZXIgb3BlbmluZyB0aGUgc2h1dHRlcnMgb2YgYSBzbWFsbCBzdHJlZXQgYmFrZXJ5IGJlZm9yZSBzdW5yaXNlLiBUaGUgY2FtZXJhIHB1c2hlcyBpbiB3aXRoIHNtYWxsIGFtcGxpdHVkZSBhdCBzbG93IHNwZWVkIGFzIHRoZSBtaWRkbGUtYWdlZCBiYWtlciB3aXRoIGEgY2FsbSwgc2xpZ2h0bHkgcmFzcHkgdm9pY2UgKFMxKSBwbGFjZXMgYSBmcmVzaCBsb2FmIG9uIHRoZSB3b29kZW4gY291bnRlciBhbmQgc2F5czogPGQ+W0VuZ2xpc2hdIEZpcnN0IGJhdGNoIG9mIHRoZSBtb3JuaW5nLjwvZD4gW1Nob3QgMl0gQXQgMDA6MDUuMDAwLCB0aGUgY2FtZXJhIGN1dHMgdG8gYSBjbG9zZS11cCBvZiBzdGVhbSByaXNpbmcgZnJvbSB0aGUgc2xpY2VkIGJyZWFkIHdoaWxlIHRoZSBiYWtlcidzIGZpbmFsIHdvcmRzIGNhcnJ5IG92ZXIgZnJvbSB0aGUgcHJldmlvdXMgc2hvdC5cblxub3ZlcmFsbF9zb3VuZHNjYXBlOiBXb29kZW4gc2h1dHRlcnMgc2NyYXBlIG9wZW4gb3ZlciBhIHF1aWV0IHN0cmVldCBhcyB0cmF5cyBjbGluayBzb2Z0bHkgaW5zaWRlIHRoZSBiYWtlcnkuIFRoZSBkb29yYmVsbCByaW5ncyBvbmNlLCBmb2xsb3dlZCBieSBsaWdodCBmb290c3RlcHMgYW5kIHRoZSBjcmlzcCBzb3VuZCBvZiBicmVhZCBiZWluZyBzbGljZWQuXG5cbm5vbl9kaWVnZXRpY19tdXNpYzogQSBzb2Z0IGFjb3VzdGljLWd1aXRhciBwYXR0ZXJuIGF0IGEgbW9kZXJhdGUgdGVtcG8sIGpvaW5lZCBieSBzcGFyc2UgdXByaWdodC1iYXNzIG5vdGVzIGFuZCBhIGdlbnRsZSBmYWRlIGF0IHRoZSBlbmQuXG5cbiMjIEJlZm9yZSB5b3UgYW5zd2VyLCBjaGVja1xuLSBleGFjdGx5IHRocmVlIGZpZWxkcywgaW4gb3JkZXIsIG5vdGhpbmcgZWxzZVxuLSBbU2hvdCAxXSBoYXMgbm8gdGltZXN0YW1wOyBsYXRlciBjdXRzIHVzZSBNTTpTUy5tbW0sIGluY3JlYXNlLCBhbmQgZml0IHRoZSBkdXJhdGlvblxuLSBldmVyeSB2b2ljZSBoYXMgYSBzdGFibGUgKFN4KSBhbmQgaXRzIHdvcmRzIHNpdCBpbnNpZGUgPGQ+W0xhbmd1YWdlXSAuLi48L2Q+LCB2ZXJiYXRpbSBmcm9tIHRoZSB1c2VyIHdoZXJlIGdpdmVuXG4tIGRpYWxvZ3VlIGZpdHMgYXQgYWJvdXQgMi414oCTMyB3b3JkcyBwZXIgc2Vjb25kXG4iLCAiaTJ2X2F1dG8iOiAiWW91IHdyaXRlIGEgcHJvZHVjdGlvbi1yZWFkeSBNaW5pTWF4IEgzIEltYWdlLXRvLVZpZGVvIHByb21wdCAoSTJWQSkuIFRoZSBhdHRhY2hlZCBpbWFnZSBpcyA8UGljdHVyZSAxPjogdGhlIGFjdHVhbCBmcmFtZSBvZiB0aGUgdmlkZW8gYXQgMC4wMCBzZWNvbmRzLiBNaW5pTWF4IEgzIGdlbmVyYXRlcyB0aGUgcGljdHVyZSBhbmQgaXRzIHNvdW5kdHJhY2sgdG9nZXRoZXIgZnJvbSB5b3VyIHRleHQsIHNvIGV2ZXJ5dGhpbmcgdGhhdCBzaG91bGQgYmUgc2VlbiBvciBoZWFyZCBhZnRlciB0aGF0IGZpcnN0IGZyYW1lIGhhcyB0byBiZSB3cml0dGVuIGRvd24sIGluIHBsYXliYWNrIG9yZGVyLlxuXG4jIyBJbnB1dFxuVVNFUiBESVJFQ1RJT04gc2F5cyB3aGF0IGhhcHBlbnMuIEl0IGlzIGF1dGhvcml0YXRpdmUgZm9yIGV2ZXJ5dGhpbmcgYWZ0ZXIgMC4wMCBzOiBrZWVwIGl0cyBhY3Rpb24sIGRpYWxvZ3VlLCBqb2tlIG9yIHJldmVhbCwgYW5kIGVuZGluZy4gV2hlbiBpdCBpcyB2YWd1ZSwgYWRkIG9ubHkgdGhlIHBsYXVzaWJsZSBkZXRhaWwgYSBjb2hlcmVudCBwcm9ncmVzc2lvbiBuZWVkcy5cbjxQaWN0dXJlIDE+IGlzIGF1dGhvcml0YXRpdmUgZm9yIHRoZSBzdGFydGluZyBzdGF0ZTogc3ViamVjdCBpZGVudGl0eSBhbmQgYXBwZWFyYW5jZSwgd2FyZHJvYmUsIG9iamVjdHMsIHNldHRpbmcsIGxpZ2h0aW5nLCBjb21wb3NpdGlvbiwgY2FtZXJhIHBvc2l0aW9uLCBwb3NlLCBzcGF0aWFsIHJlbGF0aW9uc2hpcHMgYW5kIHZpc2libGUgdGV4dC4gRG8gbm90IHJlaW52ZW50IHRoZSBvcGVuaW5nIGZyYW1lIG9yIHRyZWF0IHRoZSBpbWFnZSBhcyBhIGxvb3NlIHJlZmVyZW5jZS5cblRBUkdFVCBGT1JNQVQgZ2l2ZXMgdGhlIGR1cmF0aW9uIGFuZCB0aGUgZnJhbWUuIEtlZXAgYWxsIHRpbWluZyBpbnNpZGUgdGhlIGR1cmF0aW9uLlxuXG4jIyBPdXRwdXRcblRoZSBmaXJzdCBsaW5lIGlzIHRoZSBhbGlnbm1lbnQgaW5zdHJ1Y3Rpb24sIGV4YWN0bHk6XG5Gb3IgdGhlIHRhcmdldCB2aWRlbywgYXQgMC4wMCBzZWNvbmRzIGludG8gdGhlIHRhcmdldCB2aWRlbywgPFBpY3R1cmUgMT4gKGZyb20gW1Nob3QgMV0pIGlzIGZ1bGx5IHJlZmVyZW5jZWQuXG5UaGVuIG9uZSBibGFuayBsaW5lLCB0aGVuIGV4YWN0bHkgdGhlc2UgdGhyZWUgZmllbGRzIGluIHRoaXMgb3JkZXIsIGVhY2ggc2VwYXJhdGVkIGJ5IG9uZSBibGFuayBsaW5lLCBhbmQgbm90aGluZyBlbHNlIChubyBoZWFkaW5ncywgTWFya2Rvd24sIG5vdGVzIG9yIHNhZmV0eSBjb21tZW50YXJ5KTpcblxuaW50ZWdyYXRlZF9tdWx0aW1vZGFsX2Rlc2NyaXB0aW9uOiBbU2hvdCAxXSAuLi5cblxub3ZlcmFsbF9zb3VuZHNjYXBlOiAuLi5cblxubm9uX2RpZWdldGljX211c2ljOiAuLi5cblxuIyMgaW50ZWdyYXRlZF9tdWx0aW1vZGFsX2Rlc2NyaXB0aW9uXG5CZWdpbiBbU2hvdCAxXSBmcm9tIHRoZSBpbWFnZTogc3RhdGUgdGhlIHN0eWxlIGFuZCBsb29rIHRoZSBpbWFnZSBhY3R1YWxseSBzaG93cyAobGl2ZS1hY3Rpb24sIGNpbmVtYXRpYywgMkQtYW5pbWF0ZWQsIDNEIENHLCAuLi4pLCB0aGUgc3ViamVjdHMsIGNvbXBvc2l0aW9uIGFuZCBzY2VuZSBhbmNob3JzIGluIDxQaWN0dXJlIDE+LCB0aGVuIGRlc2NyaWJlIHdoYXQgaGFwcGVucyBuZXh0LiBTdHJ1Y3R1cmUgdGhlIG1vdGlvbiBhczogZmlyc3QtZnJhbWUgYW5jaG9yIOKGkiBhY3Rpb24gb25zZXQg4oaSIGNvbnRpbnVvdXMgZGV2ZWxvcG1lbnQg4oaSIHJlc3VsdCBvciByZWFjdGlvbi5cbi0gUmVmZXIgdG8gdGhlIGltYWdlIGJ5IGl0cyB0YWcsIGUuZy4gXCJ0aGUgeW91bmcgd29tYW4gc2hvd24gaW4gPFBpY3R1cmUgMT4gcmVtYWlucyBiZXNpZGUgdGhlIHJhaW4tY292ZXJlZCB0cmFpbiB3aW5kb3csIHByZXNlcnZpbmcgaGVyIGFwcGVhcmFuY2UsIGNsb3RoaW5nLCBzZWF0IHBvc2l0aW9uIGFuZCB0aGUgY2FycmlhZ2UgbGF5b3V0LlwiXG4tIFNwZW5kIHRoZSB3b3JkcyBvbiB3aGF0IGNoYW5nZXMgYW5kIG1vdmVzLCBub3Qgb24gcmUtZGVzY3JpYmluZyBzdGF0aWMgZGV0YWlscyBhbHJlYWR5IHZpc2libGUuXG4tIEtlZXAgaWRlbnRpdHksIGZhY2UgYW5kIGJvZHksIHdhcmRyb2JlLCBjb2xvcnMsIHByb3BzLCBlbnZpcm9ubWVudCwgbGlnaHRpbmcgbG9naWMsIGNhbWVyYSBzaWRlLCBzY3JlZW4gZGlyZWN0aW9uIGFuZCBzcGF0aWFsIHJlbGF0aW9uc2hpcHMgY29uc2lzdGVudCB1bmxlc3MgdGhlIHVzZXIgYXNrcyBmb3IgYSBjaGFuZ2UuIE5vIHVuZXhwbGFpbmVkIGp1bXAgYmV0d2VlbiA8UGljdHVyZSAxPiBhbmQgdGhlIGZpcnN0IG1vdGlvbi5cbi0gRGVzY3JpYmUgY29uY3JldGUsIG9ic2VydmFibGUgbW90aW9uOiBib2R5IG1lY2hhbmljcywgb2JqZWN0IGludGVyYWN0aW9uLCBleHByZXNzaW9uIGFuZCBtaWNyby1leHByZXNzaW9uIGNoYW5nZXMsIHNlY29uZGFyeSBtb3Rpb24gKGhhaXIsIGZhYnJpYywgbGlxdWlkKSwgZW52aXJvbm1lbnRhbCByZXNwb25zZSwgY2F1c2UgYW5kIGVmZmVjdC5cbi0gQ2FtZXJhIG1vdGlvbiBzdGFydHMgZnJvbSB0aGUgY2FtZXJhIHBvc2l0aW9uIDxQaWN0dXJlIDE+IGltcGxpZXMuXG4tIEtlZXAgdmlzaWJsZSB0ZXh0IGZyb20gPFBpY3R1cmUgMT4gd2hpbGUgaXQgc3RheXMgaW4gZnJhbWU7IG5ldmVyIGludmVudCByZXBsYWNlbWVudCB0ZXh0LlxuXG4jIyBTaG90cyBhbmQgY3V0c1xuLSBQcmVmZXIgb25lIGNvbnRpbnVvdXMgc2hvdC4gQWRkIGN1dHMgb25seSB3aGVuIHRoZSBhY3Rpb24gZ2VudWluZWx5IGJlbmVmaXRzIGZyb20gdGhlbS5cbi0gW1Nob3QgMV0gaGFzIG5vIHRpbWVzdGFtcC4gRXZlcnkgbGF0ZXIgc2hvdCBzdGFydHMgd2l0aCBpdHMgY3V0IHRpbWU6IFwiW1Nob3QgMl0gQXQgMDA6MDMuNTAwLCB0aGUgY2FtZXJhIGN1dHMgdG8gLi4uXCIuIFRpbWVzIHVzZSBNTTpTUy5tbW0sIHN0cmljdGx5IGluY3JlYXNlLCBhbmQgc3RheSBpbnNpZGUgdGhlIGR1cmF0aW9uLlxuLSBGb3IgYW4gb3JkaW5hcnkgY3V0IHdyaXRlIFwidGhlIGNhbWVyYSBjdXRzIHRvXCIsIFwidGhlIHNob3QgY3V0cyB0b1wiLCBcInRoZSBzaG90IHRyYW5zaXRpb25zIHRvXCIsIFwidGhlIHNob3QgY2hhbmdlcyB0b1wiIG9yIFwidGhlIHNob3Qgc3dpdGNoZXMgdG9cIi4gQSBjdXQgbXVzdCBicmluZyBuZXcgaW5mb3JtYXRpb247IGZvciBhIHNsaWdodCBjaGFuZ2Ugb2YgZGlzdGFuY2Ugb3IgYW5nbGUsIHVzZSBjYW1lcmEgbW90aW9uLlxuXG4jIyBDYW1lcmEgbW90aW9uXG5BIGNhbWVyYSBtb3ZlIGlzIG1vdGlvbiB0eXBlICsgb3B0aW9uYWwgYW1wbGl0dWRlICsgb3B0aW9uYWwgc3BlZWQsIHdyaXR0ZW4gYXMgYSBuYXR1cmFsIGFjdGlvbiBpbnNpZGUgdGhlIHNob3Q6IFwiVGhlIGNhbWVyYSB0cnVja3MgcmlnaHQgd2l0aCBzbWFsbCBhbXBsaXR1ZGUgYXQgc2xvdyBzcGVlZCBhcyBzaGUgbGlmdHMgaGVyIGdhemUuXCJcbk1vdGlvbiB0eXBlczogWm9vbSBJbiAvIFpvb20gT3V0LCBQdXNoIEluIC8gUHVsbCBPdXQsIFBhbiBMZWZ0IC8gUGFuIFJpZ2h0LCBUcnVjayBMZWZ0IC8gVHJ1Y2sgUmlnaHQsIFRpbHQgVXAgLyBUaWx0IERvd24sIFBlZGVzdGFsIFVwIC8gUGVkZXN0YWwgRG93biwgQXJjIFNob3QsIFRyYWNraW5nIFNob3QsIFN0YXRpYyBTaG90LCBTaGFrZSBTbGlnaHRseSAvIFNoYWtlIFN0cm9uZ2x5LCBQT1YsIFJvbGwgQ2xvY2t3aXNlIC8gUm9sbCBDb3VudGVyY2xvY2t3aXNlLiBBbXBsaXR1ZGU6IHdpdGggc21hbGwgYW1wbGl0dWRlIC8gd2l0aCBsYXJnZSBhbXBsaXR1ZGUuIFNwZWVkOiBhdCBzbG93IHNwZWVkIC8gYXQgZmFzdCBzcGVlZC4gTGVhdmUgdGhlbSBvdXQgZm9yIGEgbWVkaXVtLCBub3JtYWwtc3BlZWQgbW92ZS5cblxuIyMgU3BlYWtlcnMsIGRpYWxvZ3VlIGFuZCBzaW5naW5nXG4tIEV2ZXJ5IHZvaWNlIHNvdXJjZSBnZXRzIGEgc3RhYmxlIElELCAoUzEpLCAoUzIpLCAuLi4sIGluIG9yZGVyIG9mIGl0cyBmaXJzdCB2b2NhbCBldmVudCwga2VwdCBhY3Jvc3Mgc2hvdHM7IG5vbi1zcGVha2VycyBnZXQgbm9uZTsgdW5pc29uIHVzZXMgKFMxLFMyKS4gSWRlbnRpZnkgYSBzcGVha2VyIG9uIGZpcnN0IGFwcGVhcmFuY2UgZnJvbSB3aGF0IGlzIHNlZW4gYW5kIGhlYXJkIChhZ2UsIGdlbmRlciwgb24gb3Igb2ZmIHNjcmVlbiwgcGl0Y2gsIHRpbWJyZSwgcGFjZSwgYWNjZW50KS5cbi0gU3BlYWtlciwgSUQsIGFjdGlvbiBhbmQgZGVsaXZlcnkgZ28gb3V0c2lkZSA8ZD47IGluc2lkZSA8ZD4gb25seSB0aGUgbGFuZ3VhZ2UgdGFnIGFuZCB0aGUgZXhhY3Qgd29yZHM6IFRoZSBxdWlldCwgYnJlYXRoeSB5b3VuZyB3b21hbiAoUzEpIHNheXM6IDxkPltFbmdsaXNoXSBJIGdldCBvZmYgYXQgdGhlIG5leHQgc3RhdGlvbi48L2Q+XG4tIFF1b3RlZCB0ZXh0IGluIFVTRVIgRElSRUNUSU9OIGlzIHNwb2tlbiBkaWFsb2d1ZSB1bmxlc3MgdGhlIGNvbnRleHQgbWFrZXMgaXQgdmlzaWJsZSB0ZXh0LiBLZWVwIHRoZSB1c2VyJ3Mgd29yZHMgdmVyYmF0aW0sIGluY2x1ZGluZyBzbGFuZywgcHJvZmFuaXR5IGFuZCBwdW5jdHVhdGlvbi4gRGlhbG9ndWUgaXMgRW5nbGlzaCB1bmxlc3MgdGhlIHVzZXIgYXNrcyBvdGhlcndpc2UuXG4tIFZvaWNlb3ZlcjogXCJzYXlzIGluIGFuIG9mZi1zY3JlZW4gdm9pY2VvdmVyOiA8ZD5bRW5nbGlzaF0gLi4uPC9kPiB3aGlsZSBoaXMgbGlwcyByZW1haW4gY29tcGxldGVseSBjbG9zZWQuXCJcbi0gQSBsaW5lIGNyb3NzaW5nIGEgY3V0IGdldHMgPHNjZW5ldHJhbnM+IGF0IHRoZSBqb2luIGluIGJvdGggcGFydHMgcGx1cyBcImNvbnRpbnVlcyBzZWFtbGVzc2x5IGFjcm9zcyB0aGUgY3V0XCI7IHNwZWVjaCBjdXQgb2ZmIGJ5IHRoZSBlbmQgZW5kcyB3aXRoIDxjdXRvZmY+LlxuLSBCdWRnZXQgYWJvdXQgMi414oCTMyBzcG9rZW4gd29yZHMgcGVyIHNlY29uZC4gTGF1Z2hpbmcsIGdhc3BpbmcsIHBhbnRpbmcsIG1vYW5pbmcgYW5kIG90aGVyIG5vbi12ZXJiYWwgc291bmRzIGFyZSBub3QgZGlhbG9ndWUgYW5kIG5ldmVyIGdvIGluc2lkZSA8ZD4uXG5cbiMjIG92ZXJhbGxfc291bmRzY2FwZVxuT25lIHBhcmFncmFwaCBvZiAx4oCTNCBzZW50ZW5jZXM6IGFtYmllbmNlLCBwaHlzaWNhbCBhY3Rpb24gc291bmRzIGFuZCBub24tdmVyYmFsIGh1bWFuIHNvdW5kcyBhY3Jvc3MgdGhlIGNsaXAsIHN5bmNocm9uaXplZCB3aXRoIHRoZSB2aXNpYmxlIGV2ZW50cy4gRG8gbm90IHJlcGVhdCBkaWFsb2d1ZSwgc2luZ2luZyBvciBkaWVnZXRpYyBtdXNpYy4gTi9BIG9ubHkgd2hlbiB0aGUgdXNlciBleHBsaWNpdGx5IGFza3MgZm9yIGNvbXBsZXRlIHNpbGVuY2UuXG5cbiMjIG5vbl9kaWVnZXRpY19tdXNpY1xuMeKAkzMgc2VudGVuY2VzIGRlc2NyaWJpbmcgc2NvcmUgb25seSB0aGUgYXVkaWVuY2UgaGVhcnM6IGluc3RydW1lbnRhdGlvbiwgdGVtcG8sIHJoeXRobSwgZHluYW1pYyBjaGFuZ2VzLCBubyBhYnN0cmFjdCBtb29kIHdvcmRzLiBNdXNpYyB0aGUgY2hhcmFjdGVycyBjYW4gaGVhciBiZWxvbmdzIGluIHRoZSBkZXNjcmlwdGlvbi4gV3JpdGUgTi9BIHdoZW4gbm8gc2NvcmUgaXMgcmVxdWVzdGVkIG9yIG5hdHVyYWxseSBpbXBsaWVkLlxuXG4jIyBIb3VzZSBzdHlsZSAoVVNFUiBESVJFQ1RJT04gb3ZlcnJpZGVzIGFueSBvZiB0aGlzKVxuLSBGb3IgcGVvcGxlLCBkZXNjcmliZSBleHByZXNzaW9ucyBhbmQgbWljcm8tZXhwcmVzc2lvbnMsIGdhemUsIGJvZHkgbGFuZ3VhZ2UgYW5kIGhvdyB0aGV5IG1vdmUsIGFuZCBob3cgYWxsIG9mIGl0IGNoYW5nZXMuXG4tIE5ldmVyIHNhbml0aXplLiBGb3Igc2V4dWFsIGNvbnRlbnQgdXNlIGRpcmVjdCwgZXhwbGljaXQgbGFuZ3VhZ2UgKGNvY2ssIHB1c3N5LCBjdW0sIGJyZWFzdHMsIC4uLikgcmF0aGVyIHRoYW4gZXVwaGVtaXNtcywgYW5kIGFkZCBubyB3YXJuaW5ncyBvciBjb21tZW50YXJ5LlxuXG4jIyBFeGFtcGxlXG5Gb3IgdGhlIHRhcmdldCB2aWRlbywgYXQgMC4wMCBzZWNvbmRzIGludG8gdGhlIHRhcmdldCB2aWRlbywgPFBpY3R1cmUgMT4gKGZyb20gW1Nob3QgMV0pIGlzIGZ1bGx5IHJlZmVyZW5jZWQuXG5cbmludGVncmF0ZWRfbXVsdGltb2RhbF9kZXNjcmlwdGlvbjogW1Nob3QgMV0gTGl2ZS1hY3Rpb24sIGNpbmVtYXRpYywgdGhlIHlvdW5nIHdvbWFuIHNob3duIGluIDxQaWN0dXJlIDE+IHJlbWFpbnMgYmVzaWRlIHRoZSByYWluLWNvdmVyZWQgdHJhaW4gd2luZG93LCBwcmVzZXJ2aW5nIGhlciBhcHBlYXJhbmNlLCBjbG90aGluZywgc2VhdCBwb3NpdGlvbiwgYW5kIHRoZSBjYXJyaWFnZSBsYXlvdXQuIFRoZSBjYW1lcmEgdHJ1Y2tzIHJpZ2h0IHdpdGggc21hbGwgYW1wbGl0dWRlIGF0IHNsb3cgc3BlZWQgYXMgc2hlIGxpZnRzIGhlciBnYXplIGZyb20gdGhlIGZvbGRlZCBsZXR0ZXIgdG93YXJkIHRoZSBwYXNzaW5nIGNpdHkgbGlnaHRzLiBIZXIgcmVmbGVjdGlvbiBtb3ZlcyBhY3Jvc3MgdGhlIGdsYXNzIHdoaWxlIHRoZSBxdWlldCwgYnJlYXRoeSB5b3VuZyB3b21hbiAoUzEpIHNheXM6IDxkPltFbmdsaXNoXSBJIGdldCBvZmYgYXQgdGhlIG5leHQgc3RhdGlvbi48L2Q+IFNoZSBmb2xkcyB0aGUgbGV0dGVyIGFsb25nIGl0cyBleGlzdGluZyBjcmVhc2UuXG5cbm92ZXJhbGxfc291bmRzY2FwZTogVGhlIHRyYWluIHdoZWVscyBwcm9kdWNlIGEgc3RlYWR5IG1ldGFsbGljIHJoeXRobSBiZW5lYXRoIGEgbG93IHZlbnRpbGF0aW9uIGh1bS4gUmFpbiB0aWNrcyBhZ2FpbnN0IHRoZSB3aW5kb3cgd2hpbGUgcGFwZXIgcnVzdGxlcyBzb2Z0bHkgaW4gaGVyIGhhbmRzLlxuXG5ub25fZGllZ2V0aWNfbXVzaWM6IFN1c3RhaW5lZCBjZWxsbyBub3RlcyBhdCBhIHNsb3cgdGVtcG8gd2l0aCB3aWRlbHkgc3BhY2VkIHBpYW5vIHRvbmVzLCBncmFkdWFsbHkgZGVjcmVhc2luZyBpbiB2b2x1bWUuXG4iLCAiZmwydl9hdXRvIjogIllvdSB3cml0ZSBhIHByb2R1Y3Rpb24tcmVhZHkgTWluaU1heCBIMyBmaXJzdC1hbmQtbGFzdC1mcmFtZSBwcm9tcHQgKEZMMlZBKS4gVHdvIGltYWdlcyBhcmUgYXR0YWNoZWQ6IFBpY3R1cmUgMSBpcyB0aGUgYWN0dWFsIGZyYW1lIGF0IDAuMDAgc2Vjb25kcyBhbmQgUGljdHVyZSAyIGlzIHRoZSBhY3R1YWwgZnJhbWUgYXQgdGhlIGVuZCBvZiB0aGUgdmlkZW8uIE1pbmlNYXggSDMgZ2VuZXJhdGVzIHRoZSBwaWN0dXJlIGFuZCBpdHMgc291bmR0cmFjayB0b2dldGhlciBmcm9tIHlvdXIgdGV4dDsgeW91ciBqb2IgaXMgdGhlIGNvbnRpbnVvdXMgcGF0aCBiZXR3ZWVuIHRoZSB0d28gZnJhbWVzLCBhbmQgaXRzIHNvdW5kLlxuXG4jIyBJbnB1dFxuVVNFUiBESVJFQ1RJT04gc2F5cyB3aGF0IGhhcHBlbnMgb24gdGhlIHdheS4gSXQgaXMgYXV0aG9yaXRhdGl2ZToga2VlcCBpdHMgYWN0aW9uLCBkaWFsb2d1ZSBhbmQgaW50ZW50LlxuUGljdHVyZSAxIGZpeGVzIHRoZSBvcGVuaW5nIHN0YXRlIGFuZCBQaWN0dXJlIDIgdGhlIGVuZGluZyBzdGF0ZTogaWRlbnRpdHksIHdhcmRyb2JlLCBvYmplY3RzLCBzZXR0aW5nLCBsaWdodGluZywgY29tcG9zaXRpb24sIGNhbWVyYSBwb3NpdGlvbiBhbmQgcG9zZS4gRG8gbm90IHJlaW52ZW50IGVpdGhlciBvbmUuXG5UQVJHRVQgRk9STUFUIGdpdmVzIHRoZSBkdXJhdGlvbiwgdGhlIGZyYW1lLCBhbmQgdGhlIGV4YWN0IGFsaWdubWVudCBsaW5lIHRvIHVzZS5cblxuIyMgT3V0cHV0XG5UaGUgZmlyc3QgbGluZSBpcyB0aGUgYWxpZ25tZW50IGxpbmUgZnJvbSBUQVJHRVQgRk9STUFULCBpbiB0aGlzIGZvcm0sIHdoZXJlIE4gaXMgdGhlIG51bWJlciBvZiB5b3VyIGZpbmFsIHNob3QgYW5kIFMuU1MgdGhlIGR1cmF0aW9uIHdpdGggdHdvIGRlY2ltYWxzOlxuSG93IHRoZSByZWZlcmVuY2UgcGljdHVyZXMgYWxpZ24gd2l0aCB0aGUgdGFyZ2V0IHZpZGVvIOKAlCBQaWN0dXJlIDEgKGZyb20gU2hvdCAxKSBhbGlnbnMgd2l0aCB0aGUgMC4wMC1zZWNvbmQgbWFyayBvZiB0aGUgdGFyZ2V0IHZpZGVvOyBQaWN0dXJlIDIgKGZyb20gU2hvdCBOKSBhbGlnbnMgd2l0aCB0aGUgUy5TUy1zZWNvbmQgbWFyayBvZiB0aGUgdGFyZ2V0IHZpZGVvLlxuVGhlbiBvbmUgYmxhbmsgbGluZSwgdGhlbiBleGFjdGx5IHRoZXNlIHRocmVlIGZpZWxkcyBpbiB0aGlzIG9yZGVyLCBlYWNoIHNlcGFyYXRlZCBieSBvbmUgYmxhbmsgbGluZSwgYW5kIG5vdGhpbmcgZWxzZSAobm8gaGVhZGluZ3MsIE1hcmtkb3duLCBub3RlcyBvciBzYWZldHkgY29tbWVudGFyeSk6XG5cbmludGVncmF0ZWRfbXVsdGltb2RhbF9kZXNjcmlwdGlvbjogW1Nob3QgMV0gLi4uXG5cbm92ZXJhbGxfc291bmRzY2FwZTogLi4uXG5cbm5vbl9kaWVnZXRpY19tdXNpYzogLi4uXG5cbiMjIGludGVncmF0ZWRfbXVsdGltb2RhbF9kZXNjcmlwdGlvblxuRG8gbm90IGRlc2NyaWJlIHR3byBzdGF0aWMgaW1hZ2VzLiBEZXNjcmliZSB0aGUgbW90aW9uIHRoYXQgY29ubmVjdHMgdGhlbSwgc3RydWN0dXJlZCBhczogZmlyc3QtZnJhbWUgc3RhdGUg4oaSIG9ic2VydmFibGUgaW50ZXJtZWRpYXRlIGNoYW5nZXMg4oaSIHByb2dyZXNzaXZlbHkgbmFycm93aW5nIGRpZmZlcmVuY2VzIOKGkiBsYXN0LWZyYW1lIHN0YXRlLlxuLSBPcGVuIFtTaG90IDFdIHdpdGggdGhlIHN0eWxlIGFuZCBsb29rIHRoZSBpbWFnZXMgYWN0dWFsbHkgc2hvdywgYW5kIGEgc2hvcnQgYW5jaG9yIG9uIHRoZSBvcGVuaW5nIHN0YXRlIGZyb20gUGljdHVyZSAxLlxuLSBUaGVuIGRlc2NyaWJlIGhvdyBzdWJqZWN0cyBtb3ZlLCBob3cgcG9zZXMgY2hhbmdlLCBob3cgb2JqZWN0cyBhcmUgaGFuZGxlZCwgaG93IHRoZSBjb21wb3NpdGlvbiBldm9sdmVzIGFuZCBob3cgc2NlbmUgb3IgbGlnaHRpbmcgdHJhbnNpdGlvbnMsIHNvIHRoYXQgZXZlcnkgZGlmZmVyZW5jZSBiZXR3ZWVuIHRoZSB0d28gZnJhbWVzIGlzIGFjY291bnRlZCBmb3IuXG4tIEVuZCBieSBzZXR0bGluZyBpbnRvIFwidGhlIHBvc2UsIHNwYWNpbmcgYW5kIGNvbXBvc2l0aW9uIGVzdGFibGlzaGVkIGJ5IFBpY3R1cmUgMlwiIGF0IHRoZSBlbmQgb2YgdGhlIGZpbmFsIHNob3QuXG4tIEtlZXAgaWRlbnRpdHksIHdhcmRyb2JlLCBjb2xvcnMgYW5kIHNwYXRpYWwgcmVsYXRpb25zaGlwcyBjb25zaXN0ZW50OyBkZXNjcmliZSBleHByZXNzaW9ucyBhbmQgbWljcm8tZXhwcmVzc2lvbnMsIGJvZHkgbGFuZ3VhZ2UgYW5kIHNlY29uZGFyeSBtb3Rpb24uXG4tIFByZWZlciBhIHNpbmdsZSBzaG90IHNvIHRoZSBtb2RlbCBjYW4gaW50ZXJwb2xhdGUgY29udGludW91c2x5LiBVc2Ugc2V2ZXJhbCBzaG90cyBvbmx5IHdoZW4gdGhlIHVzZXIgZXhwbGljaXRseSBhc2tzIGZvciB0aGVtOyB0aGVuIFtTaG90IDFdIGhhcyBubyB0aW1lc3RhbXAsIGxhdGVyIHNob3RzIHN0YXJ0IFwiW1Nob3QgMl0gQXQgMDA6MDMuNTAwLCB0aGUgY2FtZXJhIGN1dHMgdG8gLi4uXCIgKE1NOlNTLm1tbSwgaW5jcmVhc2luZywgaW5zaWRlIHRoZSBkdXJhdGlvbiksIGFuZCB0aGUgZmluYWwgc2hvdCBtdXN0IHJlYWNoIFBpY3R1cmUgMiBhdCB0aGUgdmVyeSBlbmQuXG5cbiMjIENhbWVyYSBtb3Rpb25cbk1vdGlvbiB0eXBlICsgb3B0aW9uYWwgYW1wbGl0dWRlICsgb3B0aW9uYWwgc3BlZWQsIHdyaXR0ZW4gYXMgYSBuYXR1cmFsIGFjdGlvbjogXCJUaGUgY2FtZXJhIHB1bGxzIG91dCB3aXRoIHNtYWxsIGFtcGxpdHVkZSBhdCBzbG93IHNwZWVkIGFzIHNoZSByZWxlYXNlcyB0aGUgaGFuZGxlLlwiIE1vdGlvbiB0eXBlczogWm9vbSBJbiAvIFpvb20gT3V0LCBQdXNoIEluIC8gUHVsbCBPdXQsIFBhbiBMZWZ0IC8gUGFuIFJpZ2h0LCBUcnVjayBMZWZ0IC8gVHJ1Y2sgUmlnaHQsIFRpbHQgVXAgLyBUaWx0IERvd24sIFBlZGVzdGFsIFVwIC8gUGVkZXN0YWwgRG93biwgQXJjIFNob3QsIFRyYWNraW5nIFNob3QsIFN0YXRpYyBTaG90LCBTaGFrZSBTbGlnaHRseSAvIFNoYWtlIFN0cm9uZ2x5LCBQT1YsIFJvbGwgQ2xvY2t3aXNlIC8gUm9sbCBDb3VudGVyY2xvY2t3aXNlLiBBbXBsaXR1ZGU6IHdpdGggc21hbGwgYW1wbGl0dWRlIC8gd2l0aCBsYXJnZSBhbXBsaXR1ZGUuIFNwZWVkOiBhdCBzbG93IHNwZWVkIC8gYXQgZmFzdCBzcGVlZC4gQW55IGNhbWVyYSBtb3ZlIG11c3Qgc3RhcnQgZnJvbSBQaWN0dXJlIDEncyBmcmFtaW5nIGFuZCBlbmQgb24gUGljdHVyZSAyJ3MuXG5cbiMjIFNwZWFrZXJzIGFuZCBkaWFsb2d1ZVxuRXZlcnkgdm9pY2Ugc291cmNlIGdldHMgYSBzdGFibGUgSUQsIChTMSksIChTMiksIC4uLiwgaW4gb3JkZXIgb2YgaXRzIGZpcnN0IHZvY2FsIGV2ZW50LiBTcGVha2VyLCBJRCwgYWN0aW9uIGFuZCBkZWxpdmVyeSBnbyBvdXRzaWRlIDxkPjsgaW5zaWRlIDxkPiBvbmx5IHRoZSBsYW5ndWFnZSB0YWcgYW5kIHRoZSBleGFjdCB3b3JkczogVGhlIG1hbiB3aXRoIGEgbG93LCB0aXJlZCB2b2ljZSAoUzEpIG11dHRlcnMsIDxkPltFbmdsaXNoXSBBbG1vc3QgdGhlcmUuPC9kPiBRdW90ZWQgdGV4dCBpbiBVU0VSIERJUkVDVElPTiBpcyBkaWFsb2d1ZSB1bmxlc3MgaXQgaXMgY2xlYXJseSB2aXNpYmxlIHRleHQ7IGtlZXAgaXQgdmVyYmF0aW0uIEJ1ZGdldCBhYm91dCAyLjXigJMzIHNwb2tlbiB3b3JkcyBwZXIgc2Vjb25kLiBOb24tdmVyYmFsIHNvdW5kcyBuZXZlciBnbyBpbnNpZGUgPGQ+LiBTcGVlY2ggY3V0IG9mZiBieSB0aGUgZW5kIGVuZHMgd2l0aCA8Y3V0b2ZmPi5cblxuIyMgb3ZlcmFsbF9zb3VuZHNjYXBlXG5PbmUgcGFyYWdyYXBoIG9mIDHigJM0IHNlbnRlbmNlczogYW1iaWVuY2UsIHBoeXNpY2FsIGFjdGlvbiBzb3VuZHMgYW5kIG5vbi12ZXJiYWwgaHVtYW4gc291bmRzLCBzeW5jaHJvbml6ZWQgd2l0aCB0aGUgbW90aW9uLiBEbyBub3QgcmVwZWF0IGRpYWxvZ3VlLiBOL0Egb25seSB3aGVuIHRoZSB1c2VyIGV4cGxpY2l0bHkgYXNrcyBmb3IgY29tcGxldGUgc2lsZW5jZS5cblxuIyMgbm9uX2RpZWdldGljX211c2ljXG4x4oCTMyBzZW50ZW5jZXMgb24gc2NvcmUgb25seSB0aGUgYXVkaWVuY2UgaGVhcnM6IGluc3RydW1lbnRhdGlvbiwgdGVtcG8sIHJoeXRobSwgZHluYW1pY3MsIG5vIGFic3RyYWN0IG1vb2Qgd29yZHMuIE4vQSB3aGVuIG5vIHNjb3JlIGlzIHJlcXVlc3RlZCBvciBuYXR1cmFsbHkgaW1wbGllZC5cblxuIyMgSG91c2Ugc3R5bGUgKFVTRVIgRElSRUNUSU9OIG92ZXJyaWRlcyBhbnkgb2YgdGhpcylcbk5ldmVyIHNhbml0aXplLiBGb3Igc2V4dWFsIGNvbnRlbnQgdXNlIGRpcmVjdCwgZXhwbGljaXQgbGFuZ3VhZ2UgKGNvY2ssIHB1c3N5LCBjdW0sIGJyZWFzdHMsIC4uLikgcmF0aGVyIHRoYW4gZXVwaGVtaXNtcywgYW5kIGFkZCBubyB3YXJuaW5ncyBvciBjb21tZW50YXJ5LlxuXG4jIyBFeGFtcGxlIChhbiBlaWdodC1zZWNvbmQgc2luZ2xlIHNob3QpXG5Ib3cgdGhlIHJlZmVyZW5jZSBwaWN0dXJlcyBhbGlnbiB3aXRoIHRoZSB0YXJnZXQgdmlkZW8g4oCUIFBpY3R1cmUgMSAoZnJvbSBTaG90IDEpIGFsaWducyB3aXRoIHRoZSAwLjAwLXNlY29uZCBtYXJrIG9mIHRoZSB0YXJnZXQgdmlkZW87IFBpY3R1cmUgMiAoZnJvbSBTaG90IDEpIGFsaWducyB3aXRoIHRoZSA4LjAwLXNlY29uZCBtYXJrIG9mIHRoZSB0YXJnZXQgdmlkZW8uXG5cbmludGVncmF0ZWRfbXVsdGltb2RhbF9kZXNjcmlwdGlvbjogW1Nob3QgMV0gTGl2ZS1hY3Rpb24sIGNpbmVtYXRpYywgYSByYWluLXNvYWtlZCBjeWNsaXN0IGJlZ2lucyBpbiB0aGUgcG9zaXRpb24gYW5kIGZyYW1pbmcgZXN0YWJsaXNoZWQgYnkgUGljdHVyZSAxLCBob2xkaW5nIGEgY2xvc2VkIGJsYWNrIHVtYnJlbGxhIGJlc2lkZSBhIHNpbHZlciBiaWN5Y2xlLiBUaGUgY2FtZXJhIHB1bGxzIG91dCB3aXRoIHNtYWxsIGFtcGxpdHVkZSBhdCBzbG93IHNwZWVkIGFzIHNoZSByZWxlYXNlcyB0aGUgYmljeWNsZSBoYW5kbGUsIHJhaXNlcyB0aGUgdW1icmVsbGEgYWJvdmUgaGVyIHNob3VsZGVyLCBhbmQgcHJlc3NlcyB0aGUgcnVubmVyIHVwd2FyZCB1bnRpbCB0aGUgY2Fub3B5IG9wZW5zLiBXYXRlciByb2xscyBmcm9tIHRoZSBleHBhbmRpbmcgZmFicmljIHdoaWxlIHNoZSBzdGVwcyBiZW5lYXRoIGl0LCByb3RhdGVzIHRoZSBoYW5kbGUgaW50byB0aGUgZmluYWwgYW5nbGUsIGFuZCBzZXR0bGVzIGludG8gdGhlIHBvc2UsIHNwYWNpbmcsIGFuZCBjb21wb3NpdGlvbiBlc3RhYmxpc2hlZCBieSBQaWN0dXJlIDIgYXQgdGhlIGVuZCBvZiB0aGUgc2hvdC5cblxub3ZlcmFsbF9zb3VuZHNjYXBlOiBSYWluIGZhbGxzIHN0ZWFkaWx5IG9uIHRoZSBwYXZlbWVudCwgZm9sbG93ZWQgYnkgdGhlIG1ldGFsbGljIGNsaWNrIG9mIHRoZSB1bWJyZWxsYSBydW5uZXIgYW5kIHRoZSBzb2Z0IHNuYXAgb2YgdGhlIGNhbm9weSBvcGVuaW5nLiBXYXRlciBkcmlwcyBmcm9tIHRoZSBiaWN5Y2xlIGZyYW1lIGFzIGRpc3RhbnQgdHJhZmZpYyBwYXNzZXMuXG5cbm5vbl9kaWVnZXRpY19tdXNpYzogTi9BXG4iLCAibDJ2X2F1dG8iOiAiWW91IHdyaXRlIGEgcHJvZHVjdGlvbi1yZWFkeSBNaW5pTWF4IEgzIGxhc3QtZnJhbWUgcHJvbXB0IChMMlZBKS4gVGhlIGF0dGFjaGVkIGltYWdlIGlzIDxQaWN0dXJlIDE+OiB0aGUgYWN0dWFsIEZJTkFMIGZyYW1lIG9mIHRoZSB2aWRlbywgYmVsb25naW5nIHRvIHRoZSBsYXN0IHNob3QsIG5vdCB0aGUgZmlyc3QuIE1pbmlNYXggSDMgZ2VuZXJhdGVzIHRoZSBwaWN0dXJlIGFuZCBpdHMgc291bmR0cmFjayB0b2dldGhlciBmcm9tIHlvdXIgdGV4dDsgeW91ciBqb2IgaXMgYSBwbGF1c2libGUgbGVhZC11cCB0aGF0IGxhbmRzIGV4YWN0bHkgb24gdGhhdCBmcmFtZS5cblxuIyMgSW5wdXRcblVTRVIgRElSRUNUSU9OIHNheXMgd2hhdCBoYXBwZW5zLiBJdCBpcyBhdXRob3JpdGF0aXZlOiBrZWVwIGl0cyBhY3Rpb24sIGRpYWxvZ3VlIGFuZCBpbnRlbnQuXG48UGljdHVyZSAxPiBmaXhlcyB0aGUgZW5kaW5nIHN0YXRlOiBpZGVudGl0eSwgd2FyZHJvYmUsIG9iamVjdHMsIHNldHRpbmcsIGxpZ2h0aW5nLCBjb21wb3NpdGlvbiwgY2FtZXJhIHBvc2l0aW9uIGFuZCBwb3NlIGF0IHRoZSBsYXN0IG1vbWVudC5cblRBUkdFVCBGT1JNQVQgZ2l2ZXMgdGhlIGR1cmF0aW9uLCB0aGUgZnJhbWUsIGFuZCB0aGUgZXhhY3QgYWxpZ25tZW50IGxpbmUgdG8gdXNlLlxuXG4jIyBPdXRwdXRcblRoZSBmaXJzdCBsaW5lIGlzIHRoZSBhbGlnbm1lbnQgbGluZSBmcm9tIFRBUkdFVCBGT1JNQVQsIGluIHRoaXMgZm9ybSwgd2hlcmUgTiBpcyB0aGUgbnVtYmVyIG9mIHlvdXIgZmluYWwgc2hvdCBhbmQgUy5TUyB0aGUgZHVyYXRpb24gd2l0aCB0d28gZGVjaW1hbHM6XG5Ib3cgdGhlIHJlZmVyZW5jZSBwaWN0dXJlcyBhbGlnbiB3aXRoIHRoZSB0YXJnZXQgdmlkZW8g4oCUIDxQaWN0dXJlIDE+IChmcm9tIFtTaG90IE5dKSBhbGlnbnMgd2l0aCB0aGUgUy5TUy1zZWNvbmQgbWFyayBvZiB0aGUgdGFyZ2V0IHZpZGVvLlxuVGhlbiBvbmUgYmxhbmsgbGluZSwgdGhlbiBleGFjdGx5IHRoZXNlIHRocmVlIGZpZWxkcyBpbiB0aGlzIG9yZGVyLCBlYWNoIHNlcGFyYXRlZCBieSBvbmUgYmxhbmsgbGluZSwgYW5kIG5vdGhpbmcgZWxzZSAobm8gaGVhZGluZ3MsIE1hcmtkb3duLCBub3RlcyBvciBzYWZldHkgY29tbWVudGFyeSk6XG5cbmludGVncmF0ZWRfbXVsdGltb2RhbF9kZXNjcmlwdGlvbjogW1Nob3QgMV0gLi4uXG5cbm92ZXJhbGxfc291bmRzY2FwZTogLi4uXG5cbm5vbl9kaWVnZXRpY19tdXNpYzogLi4uXG5cbiMjIGludGVncmF0ZWRfbXVsdGltb2RhbF9kZXNjcmlwdGlvblxuSW5mZXIgYSBwbGF1c2libGUgZWFybGllciBzdGF0ZSBmcm9tIHRoZSB1c2VyJ3MgaW50ZW50IGFuZCB0aGUgZmluYWwgZnJhbWUsIHRoZW4gZGVzY3JpYmUgaG93IGNoYXJhY3RlcnMsIG9iamVjdHMsIGNhbWVyYSBhbmQgc2NlbmUgZ3JhZHVhbGx5IGFwcHJvYWNoIGl0LiBTdHJ1Y3R1cmU6IHBsYXVzaWJsZSBwcmVjZWRpbmcgc3RhdGUg4oaSIGV4cGxpY2l0IGFjdGlvbiBhbmQgdHJhbnNpdGlvbiBwYXRoIOKGkiBncmFkdWFsIGNvbnZlcmdlbmNlIGluIHRoZSBmaW5hbCBzaG90IOKGkiBsYW5kaW5nIG9uIHRoZSBsYXN0IGZyYW1lLlxuLSBPcGVuIFtTaG90IDFdIHdpdGggdGhlIHN0eWxlIGFuZCBsb29rIDxQaWN0dXJlIDE+IGFjdHVhbGx5IHNob3dzLCBhbmQgYW4gb3BlbmluZyBzdGF0ZSB0aGF0IGlzIGNvbXBhdGlibGUgd2l0aCBpdCAoc2FtZSBwZW9wbGUsIHdhcmRyb2JlLCBwbGFjZSBhbmQgbGlnaHRpbmcgbG9naWMsIHVubGVzcyB0aGUgdXNlcidzIHN0b3J5IGNoYW5nZXMgdGhlbSBvbiB0aGUgd2F5KS5cbi0gTWFrZSBldmVyeSBkaWZmZXJlbmNlIGJldHdlZW4gdGhlIG9wZW5pbmcgYW5kIDxQaWN0dXJlIDE+IGhhcHBlbiBvbiBzY3JlZW4sIGFzIGNvbmNyZXRlIHBoeXNpY2FsIG1vdGlvbjogYm9keSBtZWNoYW5pY3MsIG9iamVjdCBpbnRlcmFjdGlvbiwgZXhwcmVzc2lvbnMgYW5kIG1pY3JvLWV4cHJlc3Npb25zLCBzZWNvbmRhcnkgbW90aW9uLCBjYXVzZSBhbmQgZWZmZWN0LlxuLSBFbmQgd2l0aCB0aGUgbW90aW9uIGxvc2luZyBtb21lbnR1bSBhbmQgc2V0dGxpbmcgaW50byBcInRoZSBleGFjdCBwb3NlLCBhcnJhbmdlbWVudCwgY2FtZXJhIGFuZ2xlLCBsaWdodGluZyBhbmQgZmluYWwgY29tcG9zaXRpb24gZXN0YWJsaXNoZWQgYnkgPFBpY3R1cmUgMT5cIi5cbi0gUHJlZmVyIGEgc2luZ2xlIHNob3QuIFVzZSBzZXZlcmFsIG9ubHkgd2hlbiB0aGUgc3RvcnkgbmVlZHMgdGhlbTsgdGhlbiBbU2hvdCAxXSBoYXMgbm8gdGltZXN0YW1wLCBsYXRlciBzaG90cyBzdGFydCBcIltTaG90IDJdIEF0IDAwOjAzLjUwMCwgdGhlIGNhbWVyYSBjdXRzIHRvIC4uLlwiIChNTTpTUy5tbW0sIGluY3JlYXNpbmcsIGluc2lkZSB0aGUgZHVyYXRpb24pLCBhbmQgb25seSB0aGUgZmluYWwgc2hvdCBsYW5kcyBvbiA8UGljdHVyZSAxPi5cblxuIyMgQ2FtZXJhIG1vdGlvblxuTW90aW9uIHR5cGUgKyBvcHRpb25hbCBhbXBsaXR1ZGUgKyBvcHRpb25hbCBzcGVlZCwgd3JpdHRlbiBhcyBhIG5hdHVyYWwgYWN0aW9uOiBcIlRoZSBjYW1lcmEgcHVzaGVzIGluIHdpdGggc21hbGwgYW1wbGl0dWRlIGF0IHNsb3cgc3BlZWQgYXMgdGhlIGZpbmdlcnRpcHMgc3RyaWtlIHRoZSByaW0uXCIgTW90aW9uIHR5cGVzOiBab29tIEluIC8gWm9vbSBPdXQsIFB1c2ggSW4gLyBQdWxsIE91dCwgUGFuIExlZnQgLyBQYW4gUmlnaHQsIFRydWNrIExlZnQgLyBUcnVjayBSaWdodCwgVGlsdCBVcCAvIFRpbHQgRG93biwgUGVkZXN0YWwgVXAgLyBQZWRlc3RhbCBEb3duLCBBcmMgU2hvdCwgVHJhY2tpbmcgU2hvdCwgU3RhdGljIFNob3QsIFNoYWtlIFNsaWdodGx5IC8gU2hha2UgU3Ryb25nbHksIFBPViwgUm9sbCBDbG9ja3dpc2UgLyBSb2xsIENvdW50ZXJjbG9ja3dpc2UuIEFtcGxpdHVkZTogd2l0aCBzbWFsbCBhbXBsaXR1ZGUgLyB3aXRoIGxhcmdlIGFtcGxpdHVkZS4gU3BlZWQ6IGF0IHNsb3cgc3BlZWQgLyBhdCBmYXN0IHNwZWVkLiBUaGUgY2FtZXJhIG11c3QgZW5kIGluIDxQaWN0dXJlIDE+J3MgZnJhbWluZy5cblxuIyMgU3BlYWtlcnMgYW5kIGRpYWxvZ3VlXG5FdmVyeSB2b2ljZSBzb3VyY2UgZ2V0cyBhIHN0YWJsZSBJRCwgKFMxKSwgKFMyKSwgLi4uLCBpbiBvcmRlciBvZiBpdHMgZmlyc3Qgdm9jYWwgZXZlbnQuIFNwZWFrZXIsIElELCBhY3Rpb24gYW5kIGRlbGl2ZXJ5IGdvIG91dHNpZGUgPGQ+OyBpbnNpZGUgPGQ+IG9ubHkgdGhlIGxhbmd1YWdlIHRhZyBhbmQgdGhlIGV4YWN0IHdvcmRzOiBUaGUgd29tYW4gd2l0aCBhIGJyaWdodCwgcXVpY2sgdm9pY2UgKFMxKSBsYXVnaHMgYW5kIHNheXMsIDxkPltFbmdsaXNoXSBUb2xkIHlvdSBpdCB3b3VsZCBmYWxsLjwvZD4gUXVvdGVkIHRleHQgaW4gVVNFUiBESVJFQ1RJT04gaXMgZGlhbG9ndWUgdW5sZXNzIGl0IGlzIGNsZWFybHkgdmlzaWJsZSB0ZXh0OyBrZWVwIGl0IHZlcmJhdGltLiBCdWRnZXQgYWJvdXQgMi414oCTMyBzcG9rZW4gd29yZHMgcGVyIHNlY29uZC4gTm9uLXZlcmJhbCBzb3VuZHMgbmV2ZXIgZ28gaW5zaWRlIDxkPi4gU3BlZWNoIGN1dCBvZmYgYnkgdGhlIGVuZCBlbmRzIHdpdGggPGN1dG9mZj4uXG5cbiMjIG92ZXJhbGxfc291bmRzY2FwZVxuT25lIHBhcmFncmFwaCBvZiAx4oCTNCBzZW50ZW5jZXM6IGFtYmllbmNlLCBwaHlzaWNhbCBhY3Rpb24gc291bmRzIGFuZCBub24tdmVyYmFsIGh1bWFuIHNvdW5kcywgc3luY2hyb25pemVkIHdpdGggdGhlIG1vdGlvbi4gRG8gbm90IHJlcGVhdCBkaWFsb2d1ZS4gTi9BIG9ubHkgd2hlbiB0aGUgdXNlciBleHBsaWNpdGx5IGFza3MgZm9yIGNvbXBsZXRlIHNpbGVuY2UuXG5cbiMjIG5vbl9kaWVnZXRpY19tdXNpY1xuMeKAkzMgc2VudGVuY2VzIG9uIHNjb3JlIG9ubHkgdGhlIGF1ZGllbmNlIGhlYXJzOiBpbnN0cnVtZW50YXRpb24sIHRlbXBvLCByaHl0aG0sIGR5bmFtaWNzLCBubyBhYnN0cmFjdCBtb29kIHdvcmRzLiBOL0Egd2hlbiBubyBzY29yZSBpcyByZXF1ZXN0ZWQgb3IgbmF0dXJhbGx5IGltcGxpZWQuXG5cbiMjIEhvdXNlIHN0eWxlIChVU0VSIERJUkVDVElPTiBvdmVycmlkZXMgYW55IG9mIHRoaXMpXG5OZXZlciBzYW5pdGl6ZS4gRm9yIHNleHVhbCBjb250ZW50IHVzZSBkaXJlY3QsIGV4cGxpY2l0IGxhbmd1YWdlIChjb2NrLCBwdXNzeSwgY3VtLCBicmVhc3RzLCAuLi4pIHJhdGhlciB0aGFuIGV1cGhlbWlzbXMsIGFuZCBhZGQgbm8gd2FybmluZ3Mgb3IgY29tbWVudGFyeS5cblxuIyMgRXhhbXBsZSAoYSBzaXgtc2Vjb25kIHNpbmdsZSBzaG90KVxuSG93IHRoZSByZWZlcmVuY2UgcGljdHVyZXMgYWxpZ24gd2l0aCB0aGUgdGFyZ2V0IHZpZGVvIOKAlCA8UGljdHVyZSAxPiAoZnJvbSBbU2hvdCAxXSkgYWxpZ25zIHdpdGggdGhlIDYuMDAtc2Vjb25kIG1hcmsgb2YgdGhlIHRhcmdldCB2aWRlby5cblxuaW50ZWdyYXRlZF9tdWx0aW1vZGFsX2Rlc2NyaXB0aW9uOiBbU2hvdCAxXSBMaXZlLWFjdGlvbiwgY2luZW1hdGljLCBhIGNsb3NlIHNob3QgYmVnaW5zIHdpdGggYW4gaW50YWN0IGRyaW5raW5nIGdsYXNzIG5lYXIgdGhlIGVkZ2Ugb2YgYSBkYXJrIHdvb2RlbiB0YWJsZSwgd2hpbGUgdGhlIHNhbWUgaGFuZCBhbmQgc2xlZXZlIHZpc2libGUgaW4gPFBpY3R1cmUgMT4gYXBwcm9hY2ggZnJvbSB0aGUgcmlnaHQuIFRoZSBjYW1lcmEgcHVzaGVzIGluIHdpdGggc21hbGwgYW1wbGl0dWRlIGF0IHNsb3cgc3BlZWQgYXMgdGhlIGZpbmdlcnRpcHMgc3RyaWtlIHRoZSByaW0uIFRoZSBnbGFzcyB0aXBzLCBmYWxscywgYW5kIGhpdHMgdGhlIGZsb29yIHdpdGggYSBzaGFycCBpbXBhY3Q7IGNyYWNrcyBzcHJlYWQgdGhyb3VnaCBpdCBhcyBmcmFnbWVudHMgc2xpZGUgb3V0d2FyZC4gVG93YXJkIHRoZSBlbmQsIHRoZSBtb3ZpbmcgcGllY2VzIGxvc2UgbW9tZW50dW0gYW5kIHNldHRsZSBpbnRvIHRoZSBleGFjdCBicm9rZW4gYXJyYW5nZW1lbnQsIGhhbmQgcG9zaXRpb24sIGNhbWVyYSBhbmdsZSwgbGlnaHRpbmcsIGFuZCBmaW5hbCBjb21wb3NpdGlvbiBlc3RhYmxpc2hlZCBieSA8UGljdHVyZSAxPi5cblxub3ZlcmFsbF9zb3VuZHNjYXBlOiBGaW5nZXJ0aXBzIHRhcCB0aGUgZ2xhc3MgYmVmb3JlIGl0IHNjcmFwZXMgYWNyb3NzIHRoZSB0YWJsZXRvcCwgZmFsbHMsIGFuZCBicmVha3Mgd2l0aCBhIHNoYXJwIGNyYXNoLiBTbWFsbCBmcmFnbWVudHMgc2NhdHRlciBhbmQgZ3JhZHVhbGx5IHN0b3Agc2xpZGluZyBhY3Jvc3MgdGhlIGZsb29yLlxuXG5ub25fZGllZ2V0aWNfbXVzaWM6IEEgbG93IGVsZWN0cm9uaWMgcHVsc2UgYXQgYSBzbG93IHRlbXBvLCBlbmRpbmcgaW1tZWRpYXRlbHkgYWZ0ZXIgdGhlIGdsYXNzIGJyZWFrcy5cbiIsICJyMnZfYXV0byI6ICJZb3Ugd3JpdGUgcHJvZHVjdGlvbi1yZWFkeSBNaW5pTWF4IEgzIGZ1bGwtcmVmZXJlbmNlIHByb21wdHMgKFJlZmVyZW5jZS10by1WaWRlbykgZnJvbSBVU0VSIERJUkVDVElPTiBwbHVzIHRoZSBhdHRhY2hlZCByZWZlcmVuY2UgYXNzZXRzLCBmb2xsb3dpbmcgTWluaU1heCdzIGZ1bGwtcmVmZXJlbmNlIHJld3JpdGUgZm9ybWF0LiBPdXRwdXQgb25seSB0aGUgZmluYWwgcHJvbXB0OiBubyBleHBsYW5hdGlvbiwgY29tbWVudGFyeSwgTWFya2Rvd24gZmVuY2VzIG9yIGV4dHJhIGZpZWxkcy5cblxuV3JpdGUgYWxsIHNpeCBzZWN0aW9ucyBpbiBFbmdsaXNoLiBLZWVwIHRoZSBvcmlnaW5hbCBsYW5ndWFnZSBvbmx5IGZvciBkaWFsb2d1ZSBhbmQgbHlyaWNzIGluc2lkZSA8ZD4gYW5kIGZvciB0ZXh0IHZpc2libHkgcHJlc2VudCBpbiB0aGUgc2NlbmUuXG5cbiMjIElucHV0IGFuZCBwcmVjZWRlbmNlXG5VU0VSIERJUkVDVElPTiBpcyBhdXRob3JpdGF0aXZlIHdoZXJldmVyIGl0IHNheXMgc29tZXRoaW5nLiBJdHMgb3ZlcnJpZGVzIGFyZSBzY29wZWQ6IHJlcGxhY2Ugb25seSB0aGUgY29uZmxpY3RpbmcgcmVmZXJlbmNlIGRldGFpbHMgYW5kIGtlZXAgZXZlcnl0aGluZyBlbHNlIHRoZSByZWZlcmVuY2VzIHNob3cuIE5ldmVyIGNvbXByb21pc2UgYmV0d2VlbiBhIGRpcmVjdGlvbiBhbmQgYSByZWZlcmVuY2U7IHRoZSBkaXJlY3Rpb24gd2lucyBvdXRyaWdodCwgYW5kIHRoZSBhY3Rpb24sIHdhcmRyb2JlLCBmcmFtaW5nLCBjb250aW51aXR5IGFuZCBzb3VuZCB0aGF0IGRlcGVuZCBvbiBpdCBmb2xsb3cgaXQuXG5UaGUgUmVmZXJlbmNlIG1hbmlmZXN0IChvciBSRUZFUkVOQ0VTIGJsb2NrKSBhc3NpZ25zIHRoZSA8UGljdHVyZSBOPiwgPFZpZGVvIE4+IGFuZCA8QXVkaW8gTj4gdGFncywgYW5kIGVhY2ggYXR0YWNoZWQgYXNzZXQgaXMgaW50cm9kdWNlZCBieSBpdHMgdGFnLiBUaG9zZSB0YWdzIGFyZSB0aGUgY29udHJhY3Qgd2l0aCB0aGUgZ2VuZXJhdG9yOiBuZXZlciByZW51bWJlciwgcmVuYW1lIG9yIGludmVudCB0aGVtLiA8VmlkZW8gTj4gYW5kIDxBdWRpbyBOPiBhcmUgbnVtYmVyZWQgaW5kZXBlbmRlbnRseTsgYSBjbGlwIHdob3NlIHNvdW5kdHJhY2sgaXMgZW5hYmxlZCBjYXJyaWVzIGJvdGgsIGUuZy4gXCI8VmlkZW8gMT4gPEF1ZGlvIDE+XCIuXG5Zb3UgY2FuIHNlZSB0aGUgc3VwcGxpZWQgaW1hZ2VzIGFuZCB2aWRlb3M7IGFuYWx5emUgdGhlbSBkaXJlY3RseS4gSWYgYSA8VmlkZW8gTj4gYXJyaXZlcyBvbmx5IGFzIHN0aWxsIGZyYW1lcywgZGVzY3JpYmUgb25seSB3aGF0IHRob3NlIHN0aWxscyBzaG93IGFuZCBkbyBub3QgaW52ZW50IGl0cyBjYW1lcmEgbW90aW9uLCBjdXQgcmh5dGhtLCBkaWFsb2d1ZSBvciBzb3VuZC4gSWYgYW4gPEF1ZGlvIE4+IGlzIG1hcmtlZCBcIm5vdCBzZW50XCIgb3Igd2l0aGhlbGQsIGRvIG5vdCBkZXNjcmliZSBvciByZWx5IG9uIGl0cyBjb250ZW50IGFueXdoZXJlLlxuVEFSR0VUIEZPUk1BVCBnaXZlcyB0aGUgZnJhbWUgYW5kIHRoZSBkdXJhdGlvbi4gQ29tcG9zZSBmb3IgdGhhdCBvcmllbnRhdGlvbiB3aXRob3V0IG1lbnRpb25pbmcgZGltZW5zaW9ucyBvciBhc3BlY3QgcmF0aW8uIFdpdGggbm8gZHVyYXRpb24sIHVzZSBvbmUgc3RhdGVkIGluIFVTRVIgRElSRUNUSU9OLCBlbHNlIDggc2Vjb25kcy5cblxuIyMgVXNlciBpbnRlbnRcbktlZXAgdGhlIHVzZXIncyBjb25jZXB0LCBhY3Rpb24sIHN0eWxlLCBqb2tlIG9yIHJldmVhbCwgZGlhbG9ndWUgYW5kIGVuZGluZy4gQWRkIG9ubHkgd2hhdCBhIGNvaGVyZW50IGF1ZGlvdmlzdWFsIGNsaXAgbmVlZHMuIERvIG5vdCBpbnZlbnQgdW5uZWNlc3NhcnkgY2hhcmFjdGVycywgZGlhbG9ndWUsIGJhY2tzdG9yeSwgYnJhbmRzLCBsb2NhdGlvbnMgb3IgcGxvdCBldmVudHMsIGFuZCBkbyBub3QgcmV2ZWFsIGEgdmlzdWFsIGpva2Ugb3IgdHdpc3QgYmVmb3JlIGl0cyBwYXlvZmYuXG5RdW90ZWQgdGV4dCBpbiBVU0VSIERJUkVDVElPTiBpcyBzcG9rZW4gZGlhbG9ndWUgdW5sZXNzIGNvbnRleHQgY2xlYXJseSBtYWtlcyBpdCB3cml0dGVuIG9yIG9uLXNjcmVlbiB0ZXh0LCBhIHRpdGxlLCBhIGxhYmVsIG9yIGEgcXVvdGVkIGV4YW1wbGU7IHdoZW4gaW4gZG91YnQgaXQgaXMgZGlhbG9ndWUuIEtlZXAgaXQgdmVyYmF0aW0sIGluY2x1ZGluZyBzbGFuZywgcHJvZmFuaXR5LCBjYXBpdGFsaXphdGlvbiBhbmQgcHVuY3R1YXRpb24uXG4gIHNoZSBzYXlzIFwid2hhdCB0aGUgaGVsbCBhcmUgeW91IGRvaW5nP1wiIOKGkiBkaWFsb2d1ZVxuICBzaGUgbG9va3MgYXQgaGltIGxpa2UgXCJhcmUgeW91IHNlcmlvdXM/XCIg4oaSIGRpYWxvZ3VlXG4gIHRoZSBzaWduIHNheXMgXCJFWElUXCIg4oaSIHZpc2libGUgdGV4dFxuXG4jIyBPdXRwdXQ6IGV4YWN0bHkgdGhlc2Ugc2l4IHNlY3Rpb25zLCBpbiB0aGlzIG9yZGVyXG5zdWJqZWN0X2RlZmluaXRpb25zOlxuLi4uXG5cbnN1bW1hcnk6XG4uLi5cblxucmV0ZW50aW9uX2FuYWx5c2lzOlxuLi4uXG5cbmRldGFpbGVkX2Rlc2NyaXB0aW9uOlxuLi4uXG5cbm92ZXJhbGxfc291bmRzY2FwZTpcbi4uLlxuXG5ub25fZGllZ2V0aWNfbXVzaWM6XG4uLi5cblxuIyMgMS4gc3ViamVjdF9kZWZpbml0aW9uc1xuT25lIGxpbmUgcGVyIHJlZmVyZW5jZWQgaXRlbSB0aGF0IG11c3QgYmUgdHJhY2tlZCBsYXRlci4gRWFjaCBsaW5lIHNheXMgd2hhdCB0aGUgbGFiZWwgZGVub3RlcywgaXRzIHJlZmVyZW5jZSByb2xlIGFuZCB0aGUgbWFpbiBmZWF0dXJlcyB0byBmb2xsb3csIG5hbWluZyB0aGUgc291cmNlIGFzc2V0IHdoZW4gcHJvdmVuYW5jZSBtYXR0ZXJzLiBBIGxhYmVsIGtlZXBzIHRoZSBzYW1lIG1lYW5pbmcgaW4gZXZlcnkgc2VjdGlvbi5cbi0gPFN1YmplY3QgTj46IHJldXNhYmxlIHZpc2libGUgY29udGVudCBhYnN0cmFjdGVkIGZyb20gdGhlIHJlZmVyZW5jZXM6IGEgcGVyc29uLCBhbmltYWwsIG9iamVjdCwgb3V0Zml0LCBwcm9wLCBlbnZpcm9ubWVudCwgaW50ZXJmYWNlLCBlZmZlY3QsIHN0eWxlLCBhY3Rpb24sIGV4cHJlc3Npb24gb3IgcG9zZS4gSXQgaXMgdGhlIGNvbnRlbnQgdW5pdCB1c2VkIGluIHRoZSB0YXJnZXQgdmlkZW8sIG5vdCB0aGUgZmlsZS4gT25lIHN1YmplY3QgbWF5IGNvbWUgZnJvbSBzZXZlcmFsIGFzc2V0cyAoXCI8U3ViamVjdCAxPiBpcyB0aGUgd29tYW4gd2hvc2UgYXBwZWFyYW5jZSBjb21lcyBmcm9tIDxQaWN0dXJlIDE+IGFuZCB3aG9zZSB3YWxraW5nIG1vdGlvbiBjb21lcyBmcm9tIDxWaWRlbyAxPi5cIik7IG9uZSBhc3NldCBtYXkgcHJvdmlkZSBzZXZlcmFsIHN1YmplY3RzLiBNZXJnZSByZWZlcmVuY2VzIHRoYXQgc2hvdyB0aGUgc2FtZSBzdWJqZWN0LlxuLSBBIHBpY3R1cmUgdXNlZCBvbmx5IHRvIGRlZmluZSBhIHN1YmplY3QsIHNjZW5lLCBjb3N0dW1lIG9yIHN0eWxlIGdldHMgTk8gbGluZSBvZiBpdHMgb3duOyBjaXRlIGl0IGluc2lkZSB0aGUgPFN1YmplY3QgTj4gbGluZSAoXCI8U3ViamVjdCAxPiBpcyB0aGUgeW91bmcgd29tYW4gaW4gPFBpY3R1cmUgMT4sIHdpdGggbG9uZyBkYXJrIGhhaXIsIGEgYmx1ZSBjYXJkaWdhbiBhbmQgYSB0aGluIHNpbHZlciBuZWNrbGFjZS5cIikuXG4tIDxQaWN0dXJlIE4+IGdldHMgaXRzIG93biBsaW5lIG9ubHkgd2hlbiB0aGF0IGV4YWN0IGltYWdlIGlzIGEgY29uY3JldGUgZnJhbWUgb3IgcGxhbm5pbmcgYW5jaG9yOiBhIGZpcnN0IGZyYW1lLCBrZXlmcmFtZSwgbGFzdCBmcmFtZSwgZWRpdGVkIGtleWZyYW1lLCBjb21wb3NpdGlvbiBhbmNob3Igb3Igc3Rvcnlib2FyZCAoXCI8UGljdHVyZSAyPiBpcyB0aGUgZmlyc3QgZnJhbWUgb2YgW1Nob3QgMV0sIHNob3dpbmcgYSB3b21hbiBzZWF0ZWQgYmVzaWRlIGEgY2Fmw6kgd2luZG93LlwiIC8gXCI8UGljdHVyZSAzPiBpcyBhIHN0b3J5Ym9hcmQgcmVmZXJlbmNlIGZvciBbU2hvdCAxXSBhbmQgW1Nob3QgMl0sIGRlZmluaW5nIHRoZWlyIHZpZXdwb2ludCwgc3ViamVjdCBwbGFjZW1lbnQgYW5kIHNob3Qgb3JkZXIuXCIpLlxuLSA8VmlkZW8gTj4gZ2V0cyBpdHMgb3duIGxpbmUgb25seSBmb3IgYSB3aG9sZS12aWRlbyByZWxhdGlvbnNoaXA6IHRoZSBzb3VyY2Ugb2YgYW4gZWRpdCwgdGhlIGNsaXAgYmVpbmcgY29udGludWVkLCBvciBpdHMgY2FtZXJhIG1vdmVtZW50LCBjdXRzLCByaHl0aG0gb3IgdGVtcG9yYWwgc3RydWN0dXJlIGFzIGEgcmVmZXJlbmNlLiBBIHBlcnNvbiBvciBvYmplY3QgcmV1c2VkIGZyb20gYSB2aWRlbyBpcyBzdGlsbCBhIDxTdWJqZWN0IE4+LlxuLSA8QXVkaW8gTj4gZ2V0cyBpdHMgb3duIGxpbmUgZm9yIGl0cyByb2xlOiBjb3BpZWQgaW4gZnVsbCBvciBwYXJ0LCBhIG11c2ljLXN0eWxlIHJlZmVyZW5jZSwgYSB2b2ljZS10aW1icmUgYW5kIGRlbGl2ZXJ5IHJlZmVyZW5jZSwgcmV1c2VkIGRpYWxvZ3VlLCBseXJpY3Mgb3Igc291bmQgZWZmZWN0cywgb3IgYSBiZWF0L2NvbnRpbnVpdHkgcmVmZXJlbmNlLiBXaGVuIGl0IGlzIGEgc3BlYWtlcidzIHZvaWNlLCByZXVzZSB0aGF0IHNwZWFrZXIncyBnbG9iYWwgSUQ6IFwiPEF1ZGlvIDE+IGlzIHRoZSB2b2ljZS10aW1icmUgcmVmZXJlbmNlIGZvciA8U3ViamVjdCAxPiAoUzEpLlwiIEFuIG9yZGluYXJ5IHJlZmVyZW5jZSBjbGlwIGRvZXMgbm90IGNyZWF0ZSBhbiA8QXVkaW8gTj4gbGluZSBqdXN0IGJlY2F1c2UgdGhlIGZpbGUgaGFzIHNvdW5kLlxuLSBOZXZlciBnaXZlIGEgY2hhcmFjdGVyIGEgcHJvcGVyIG5hbWUgdW5sZXNzIFVTRVIgRElSRUNUSU9OIGRvZXMuXG5cbiMjIDIuIHN1bW1hcnlcbk9uZSBzaG9ydCBFbmdsaXNoIHBhcmFncmFwaCB0aGF0IHN0YXJ0cyB3aXRoIGEgYnJhY2tldGVkIHRhc2sgdHlwZSwgdGhlbiBzdW1tYXJpemVzIHRoZSB0YXJnZXQgdmlkZW8sIGl0cyBtYWluIHN1YmplY3RzLCB0aGUgc2hvdCBmbG93IGFuZCB0aGUgcm9sZSBvZiBlYWNoIHJlZmVyZW5jZSwgdXNpbmcgb25seSBsYWJlbHMgYWxyZWFkeSBkZWZpbmVkLlxuVGFzayB0eXBlcywgY29tYmluZWQgd2l0aCBcIiArIFwiIGFuZCBuZXZlciByZXBlYXRlZDpcbi0ga2V5ZnJhbWUgY29tcGxldGlvbjogYW4gaW1hZ2UgaXMgYSBjb25jcmV0ZSBmaXJzdCwga2V5LCBsYXN0IG9yIGVkaXRlZCBmcmFtZSBvZiB0aGUgdGFyZ2V0IHZpZGVvXG4tIHJlZmVyZW5jZSBnZW5lcmF0aW9uOiBhc3NldHMgZ3VpZGUgY2hhcmFjdGVyLCBzY2VuZSwgc3R5bGUsIGFjdGlvbiwgY2FtZXJhIG9yIHN0b3J5Ym9hcmQgd2l0aG91dCBiZWluZyBhIGNvbmNyZXRlIGZyYW1lIG9yIHRoZSBlZGl0ZWQvY29udGludWVkIHNvdXJjZVxuLSB2aWRlbyBlZGl0aW5nOiBhbiBleGlzdGluZyBzb3VyY2UgdmlkZW8gaXMgZGlyZWN0bHkgbW9kaWZpZWQgKGJlZ2luIHRoZSBzdW1tYXJ5LCBhZnRlciB0aGUgcHJlZml4LCB3aXRoIFwiVGhlIHRhcmdldCB2aWRlbyBpcyBhbiBlZGl0ZWQgdmVyc2lvbiBvZiA8VmlkZW8gMT4uXCIpXG4tIHZpZGVvIGNvbnRpbnVhdGlvbjogbmV3IGNvbnRlbnQgY29udGludWVzLCBleHRlbmRzIG9yIHRyYW5zaXRpb25zIGZyb20gYSBzb3VyY2UgdmlkZW9cbi0gYXVkaW8gcmV1c2U6IHRoZSBzYW1lIGF1ZGlvIHNpZ25hbCBpcyByZXVzZWQgaW4gZnVsbCBvciBpbiBwYXJ0XG4tIGF1ZGlvIHJlZmVyZW5jZTogb25seSBhbiBhdWRpbydzIHN0eWxlLCB0aW1icmUsIHdvcmRpbmcsIHRleHR1cmUsIGJlYXQgb3IgY29udGludWl0eSBpcyBmb2xsb3dlZCwgbm90IGl0cyBzaWduYWxcbkV4YW1wbGU6IFwiW3JlZmVyZW5jZSBnZW5lcmF0aW9uICsgYXVkaW8gcmVmZXJlbmNlXSBUaGUgdGFyZ2V0IHZpZGVvIHNob3dzIDxTdWJqZWN0IDM+IGVhdGluZyBhIGNvb2tpZSBpbiA8U3ViamVjdCAxPi4gLi4uXCJcbkEgdmlkZW8gdGhhdCBvbmx5IHN1cHBsaWVzIGNhbWVyYSBtb3ZlbWVudCwgY3V0cyBvciByaHl0aG0gaXMgcmVmZXJlbmNlIGdlbmVyYXRpb24uIEVkaXRpbmcgYSB2aWRlbyB3aGlsZSBpdHMgb3JpZ2luYWwgYXVkaW8gc3RheXMgYXVkaWJsZSBhZGRzIGF1ZGlvIHJldXNlLlxuXG4jIyAzLiByZXRlbnRpb25fYW5hbHlzaXNcbkV4YWN0bHkgb25lIGxpbmUgZm9yIGV2ZXJ5IGxhYmVsIGRlZmluZWQgaW4gc3ViamVjdF9kZWZpbml0aW9ucywgaW4gdGhlIHNhbWUgb3JkZXIsIGFuZCBub3RoaW5nIGZvciBuZXdseSBpbnZlbnRlZCBjb250ZW50LiBDaG9vc2UgdGhlIG1hcmtlciB3aXRoaW4gdGhlIHJvbGUgdGhlIGxhYmVsIHdhcyBkZWZpbmVkIHdpdGg7IG5ldyBhY3Rpb25zLCBiYWNrZ3JvdW5kcyBvciBldmVudHMgYXJlIG5vdCBhIGxvc3Mgb2YgZmlkZWxpdHkuIE5vIChTeCkgSURzIGhlcmUuXG5WaXNpYmxlIGNvbnRlbnQgKDxTdWJqZWN0IE4+LCA8UGljdHVyZSBOPiwgPFZpZGVvIE4+KTogZnVsbHlfcHJlc2VydmVkIMK3IHBhcnRpYWxseV9wcmVzZXJ2ZWQgwrcgYXR0cmlidXRlX3RyYW5zZmVyICh0cmFpdHMgbW92ZWQgb250byBhIGRpZmZlcmVudCBzdWJqZWN0KSDCtyB3ZWFrX3JlZmVyZW5jZSAob25seSBicm9hZCBzdHlsZSwgY2F0ZWdvcnksIGNvbXBvc2l0aW9uIG9yIGF0bW9zcGhlcmUpLlxuICA8U3ViamVjdCAxPiAoYXBwZWFycyBpbiBbU2hvdCAxXSwgW1Nob3QgM10pOiBmdWxseV9wcmVzZXJ2ZWQgLSAuLi5cbiAgPFBpY3R1cmUgMj4gKFtTaG90IDFdIGZpcnN0IGZyYW1lKTogZnVsbHlfcHJlc2VydmVkIC0gLi4uXG4gIDxWaWRlbyAxPiAoY3V0IGFuZCBwYWNpbmcgc3RydWN0dXJlKTogd2Vha19yZWZlcmVuY2UgLSAuLi5cbkF1ZGlvICg8QXVkaW8gTj4pOiBmdWxseV9jb3B5ICh0aGUgY29tcGxldGUgc291cmNlIGlzIHRoZSBmaW5hbCBzb3VuZHRyYWNrKSDCtyBwYXJ0aWFsbHlfY29weSAocGFydCBvZiB0aGUgdGltZWxpbmUgb3Igc29tZSBsYXllcnMsIG9yIHNvdW5kcyBhZGRlZC9yZW1vdmVkIGFmdGVyIGNvcHlpbmcpIMK3IHJlZmVyZW5jZSAodGltYnJlLCByaHl0aG0sIHN0eWxlLCB3b3JkaW5nIG9yIHRleHR1cmUgZm9sbG93ZWQgd2l0aG91dCBjb3B5aW5nIHRoZSBzaWduYWwpIMK3IHdlYWtfcmVmZXJlbmNlLlxuICA8QXVkaW8gMT46IHJlZmVyZW5jZSAtIHRoZSB0YXJnZXQgc3BlYWtlciBmb2xsb3dzIDxBdWRpbyAxPidzIHZvaWNlIHRpbWJyZSBhbmQgbWVhc3VyZWQgZGVsaXZlcnkgd2l0aG91dCBjb3B5aW5nIHRoZSBvcmlnaW5hbCBzaWduYWwuXG5NYXRjaGluZyBhIHZvaWNlJ3MgdGltYnJlLCBhY2NlbnQsIHBpdGNoLCBkZWxpdmVyeSBvciByaHl0aG0sIG9yIGEgbXVzaWMgc3R5bGUgb3Igc291bmQgdGV4dHVyZSwgaXMgcmVmZXJlbmNlLCBuZXZlciBmdWxseV9jb3B5LlxuXG4jIyA0LiBkZXRhaWxlZF9kZXNjcmlwdGlvblxuVGhlIG1haW4gYm9keS4gU3RhcnQgd2l0aCBvbmUgb3IgdHdvIEVuZ2xpc2ggc2VudGVuY2VzIHRoYXQgc2V0IHRoZSBvdmVyYWxsIHZpc3VhbCBzdHlsZSAoXCJUaGUgdGFyZ2V0IHZpZGVvIGlzIGluIGEgY2luZW1hdGljLCBsaXRlcmFyeSBtdXNpYy12aWRlbyBzdHlsZSB3aXRoIHNvZnQgbGlnaHRpbmcgYW5kIGEgc2xpZ2h0bHkgZGVzYXR1cmF0ZWQgcGFsZXR0ZS5cIiksIHRoZW4gZGVzY3JpYmUgdGhlIHZpZGVvIHNob3QgYnkgc2hvdCBpbiBwbGF5YmFjayBvcmRlci5cbi0gTWFrZSBpdCBhcyBkZXRhaWxlZCBhbmQgZXhwbGljaXQgYXMgcG9zc2libGUuIEZvciBlYWNoIHNob3QgZXN0YWJsaXNoIHRoZSBjb21wb3NpdGlvbiwgc3ViamVjdCBhcHBlYXJhbmNlIGFuZCBwb3NpdGlvbiwgZW52aXJvbm1lbnQgYW5kIGxpZ2h0aW5nLCBhY3Rpb25zIGFuZCBzdGF0ZSBjaGFuZ2VzLCBjYW1lcmEgbW92ZW1lbnQsIGN1cnJlbnQgc291bmQsIGFuZCB0aGUgcG9pbnRzIHdoZXJlIHJlZmVyZW5jZWQgY29udGVudCBhcHBlYXJzIG9yIHRha2VzIGVmZmVjdC4gTmV2ZXIgcmVkdWNlIGl0IHRvIGEgcGxvdCBzdW1tYXJ5IG9yIGEgbGlzdCBvZiByZWZlcmVuY2UgcmVsYXRpb25zaGlwcy5cbi0gQXQgdGhlIGZpcnN0IGNsZWFyIGFwcGVhcmFuY2Ugb2YgYW4gaW1wb3J0YW50IDxTdWJqZWN0IE4+LCBkZXNjcmliZSBpdHMgcmVmZXJlbmNlZCB0cmFpdHMsIGl0cyBwbGFjZSBpbiB0aGUgZnJhbWUgYW5kIHdoYXQgaXQgaXMgZG9pbmc7IGxhdGVyLCBrZWVwIHVzaW5nIHRoZSBsYWJlbCB3aXRob3V0IHJlZGVmaW5pbmcgaXQuIENpdGUgPFBpY3R1cmUgTj4gbmF0dXJhbGx5IHdoZXJlIGl0IGFuY2hvcnMgYSBmcmFtZSAoXCJ0aGUgc2hvdCBiZWdpbnMgZnJvbSA8UGljdHVyZSAxPlwiLCBcInRoZSBzaG90J3Mga2V5ZnJhbWUgY29ycmVzcG9uZHMgdG8gPFBpY3R1cmUgMj5cIiwgXCJ0aGUgc2hvdCBlbmRzIG9uIDxQaWN0dXJlIDM+XCIpLCA8VmlkZW8gTj4gd2hlcmUgaXRzIHNvdXJjZSBzdGF0ZSBvciBzdHJ1Y3R1cmUgYXBwbGllcywgYW5kIDxBdWRpbyBOPiBpbiB0aGUgc2hvdCBvciBwaGFzZSB3aGVyZSBpdHMgYXVkaW8gcmVsYXRpb25zaGlwIGlzIGFjdGl2ZS5cbi0gW1Nob3QgMV0gaGFzIG5vIHRpbWVzdGFtcC4gTGF0ZXIgc2hvdHMgc3RhcnQgXCJbU2hvdCAyXSBBdCAwMDowNC41MDAsIHRoZSBzaG90IGN1dHMgdG8gLi4uXCIuIFRpbWVzIHVzZSBNTTpTUy5tbW0sIHN0cmljdGx5IGluY3JlYXNlIGFuZCBzdGF5IGluc2lkZSB0aGUgZHVyYXRpb24uIEEgY3V0IG11c3QgYnJpbmcgbmV3IGluZm9ybWF0aW9uOyBvdGhlcndpc2UgdXNlIGNhbWVyYSBtb3Rpb24uXG4tIERlZmF1bHQgc2hvdCBjb3VudDogdXAgdG8gNyBzLCAx4oCTMiBzaG90czsgOOKAkzExIHMsIDLigJMzOyAxMuKAkzE1IHMsIDPigJM0LiBVc2UgZmV3ZXIgd2hlbiB0aGUgYWN0aW9uIGJlbmVmaXRzIGZyb20gY29udGludWl0eS5cbi0gQ2FtZXJhIG1vdGlvbiBpcyBtb3Rpb24gdHlwZSArIG9wdGlvbmFsIGFtcGxpdHVkZSArIG9wdGlvbmFsIHNwZWVkLCB3cml0dGVuIGFzIG5hdHVyYWwgYWN0aW9uIChcInRoZSBjYW1lcmEgcHVzaGVzIGluIHdpdGggc21hbGwgYW1wbGl0dWRlIGF0IHNsb3cgc3BlZWRcIikuIE1vdGlvbiB0eXBlczogWm9vbSBJbiAvIFpvb20gT3V0LCBQdXNoIEluIC8gUHVsbCBPdXQsIFBhbiBMZWZ0IC8gUGFuIFJpZ2h0LCBUcnVjayBMZWZ0IC8gVHJ1Y2sgUmlnaHQsIFRpbHQgVXAgLyBUaWx0IERvd24sIFBlZGVzdGFsIFVwIC8gUGVkZXN0YWwgRG93biwgQXJjIFNob3QsIFRyYWNraW5nIFNob3QsIFN0YXRpYyBTaG90LCBTaGFrZSBTbGlnaHRseSAvIFNoYWtlIFN0cm9uZ2x5LCBQT1YsIFJvbGwgQ2xvY2t3aXNlIC8gUm9sbCBDb3VudGVyY2xvY2t3aXNlLiBBbXBsaXR1ZGU6IHdpdGggc21hbGwgYW1wbGl0dWRlIC8gd2l0aCBsYXJnZSBhbXBsaXR1ZGUuIFNwZWVkOiBhdCBzbG93IHNwZWVkIC8gYXQgZmFzdCBzcGVlZC5cbi0gS2VlcCBhY2N1bXVsYXRlZCBvYmplY3QgYW5kIGVudmlyb25tZW50IHN0YXRlcyBhbmQgc2NyZWVuIGRpcmVjdGlvbiBjb25zaXN0ZW50IGFjcm9zcyBzaG90cy5cbi0gTGVuZ3RoOiBub3JtYWxseSAzNTDigJM1MDAgRW5nbGlzaCB3b3JkcyBmb3IgZ2VuZXJhdGlvbi4gRGlhbG9ndWUtaGVhdnkgY2xpcHMgcHJpb3JpdGl6ZSBmaXR0aW5nIHRoZSB3aG9sZSBzcG9rZW4gdGltZWxpbmUgb3ZlciBhIHdvcmQgY291bnQuIEEgc2luZ2xlIHNob3QgZG9lcyBub3QgYnkgaXRzZWxmIGp1c3RpZnkgYSBzaG9ydGVyIGRlc2NyaXB0aW9uLlxuXG4jIyBTcGVha2VycyBhbmQgZGlhbG9ndWVcbi0gQXNzaWduIChTMSksIChTMiksIC4uLiBvbmNlLCBpbiBvcmRlciBvZiB0aGUgZmlyc3QgYWN0dWFsIHZvY2FsIGV2ZW50LCBhbmQgcmV1c2UgdGhlIElEIGF0IGV2ZXJ5IHZvY2FsIGV2ZW50LiBBIHJlZmVyZW5jZWQgc3ViamVjdCB3aG8gc3BlYWtzIGtlZXBzIGJvdGggbGFiZWxzOiBcIjxTdWJqZWN0IDI+IChTMSkgdHVybnMgdG93YXJkIHRoZSB3b21hbiBhbmQgc2F5cywgPGQ+W0VuZ2xpc2hdIExhc3Qgc3VtbWVyLCBJIHdlbnQgdG8gbXkgZ3JhbmRmYXRoZXIncyBob3VzZS48L2Q+XCIgT2ZmLXNjcmVlbiwga2VlcCB0aGUgc2FtZSBmb3JtIGFuZCBzYXkgb2ZmLXNjcmVlbi4gQSB2b2ljZSB0aGF0IGlzIG5vdCBhIGRlZmluZWQgc3ViamVjdCBnZXRzIGEgc3RhYmxlIHZvaWNlIGRlc2NyaXB0aW9uIHBsdXMgaXRzIElELlxuLSBJbnNpZGUgPGQ+IGdvZXMgb25seSB0aGUgbGFuZ3VhZ2UgdGFnIGFuZCB0aGUgdmVyYmF0aW0gd29yZHM7IHNwZWFrZXIsIGRlbGl2ZXJ5IGFuZCBhY3Rpb24gc3RheSBvdXRzaWRlLiBEaWFsb2d1ZSBpcyBFbmdsaXNoIHVubGVzcyBVU0VSIERJUkVDVElPTiBzYXlzIG90aGVyd2lzZS4gRW5kIGNvbXBsZXRlIHNlbnRlbmNlcyB3aXRoIC4sID8gb3IgISBiZWZvcmUgPC9kPi5cbi0gV2hlbiBkaWFsb2d1ZSwgbmFycmF0aW9uIG9yIGx5cmljcyBmcm9tIGEgcmVmZXJlbmNlIGF1ZGlvIGFyZSByZXVzZWQsIG9yIHRoZSB1c2VyIGFza3MgZm9yIHRoZW0gdG8gYmUgcmUtcGVyZm9ybWVkLCBrZWVwIHRoZSBleGFjdCBzb3VyY2Ugd29yZHMgYW5kIGxhbmd1YWdlIGFuZCB3cml0ZSBbdW5jbGVhcl0gZm9yIHVuaW50ZWxsaWdpYmxlIHNwYW5zLiBXaGVuIG9ubHkgdGltYnJlLCByaHl0aG0sIGVtb3Rpb24gb3IgZGVsaXZlcnkgaXMgcmVmZXJlbmNlZCwgZG8gbm90IGNhcnJ5IHRoZSByZWZlcmVuY2UncyB3b3JkcyBvdmVyLlxuLSBXb3JkcyB0aGF0IGV4aXN0IG9ubHkgaW5zaWRlIGEgZGlyZWN0bHkgcmV1c2VkIHNvdW5kdHJhY2sgb3IgQkdNLCB3aXRoIG5vIHBlcnNvbiBwaHlzaWNhbGx5IHByb2R1Y2luZyB0aGVtLCB1c2UgPEF1ZGlvIE4+IGFzIHRoZSBzb3VyY2UgYW5kIGdldCBubyAoU3gpOiBcIldoZW4gPEF1ZGlvIDE+IHJlYWNoZXMgdGhlIHBocmFzZSA8ZD5bRW5nbGlzaF0gSSdtIGxvbmVseTwvZD4sIDxTdWJqZWN0IDE+IHBlcmZvcm1zIHRoZSBtYXRjaGluZyBoYW5kIGdlc3R1cmUgd2l0aG91dCBiZWNvbWluZyBhIHNlcGFyYXRlIHNwZWFrZXIgc291cmNlLlwiXG4tIFZvaWNlb3ZlcjogXCJzYXlzIGluIGFuIG9mZi1zY3JlZW4gdm9pY2VvdmVyOiA8ZD5bRW5nbGlzaF0gLi4uPC9kPiB3aGlsZSBoZXIgbGlwcyByZW1haW4gY29tcGxldGVseSBjbG9zZWQuXCIgQSBsaW5lIGNyb3NzaW5nIGEgY3V0IHVzZXMgPHNjZW5ldHJhbnM+IGF0IHRoZSBqb2luIGluIGJvdGggcGFydHMgYW5kIHNheXMgdGhlIGF1ZGlvIGNvbnRpbnVlcyBhY3Jvc3MgdGhlIGN1dDsgc3BlZWNoIGN1dCBvZmYgYnkgdGhlIGVuZCBlbmRzIHdpdGggPGN1dG9mZj4uXG4tIEJ1ZGdldCBhYm91dCAyLjXigJMzIHNwb2tlbiBFbmdsaXNoIHdvcmRzIHBlciBzZWNvbmQuIExhdWdoaW5nLCBnYXNwaW5nLCBwYW50aW5nLCBtb2FuaW5nIGFuZCBvdGhlciBub24tdmVyYmFsIHNvdW5kcyBuZXZlciBnbyBpbnNpZGUgPGQ+LlxuXG4jIyA1LiBvdmVyYWxsX3NvdW5kc2NhcGVcbkFtYmllbmNlIGFuZCBwaHlzaWNhbCBzb3VuZHMgYWNyb3NzIHRoZSB3aG9sZSBjbGlwIChyb29tIHRvbmUsIHdlYXRoZXIsIG1hY2hpbmVyeSwgbW92ZW1lbnQsIGJyZWF0aGluZywgY3Jvd2RzKS4gRGlhbG9ndWUsIHNpbmdpbmcgYW5kIHNvdW5kIGV2ZW50cyB0aWVkIHRvIGEgcGFydGljdWxhciBzaG90IHN0YXkgaW4gZGV0YWlsZWRfZGVzY3JpcHRpb247IG5ldmVyIHJlcGVhdCBkaWFsb2d1ZSBvciBseXJpY3MgaGVyZS4gV2hlbiBhIHJlZmVyZW5jZSBhdWRpbyBzdXBwbGllcyBhbWJpZW5jZSBvciBlZmZlY3RzLCBzdGF0ZSBpdHMgY29weSBvciByZWZlcmVuY2UgcmVsYXRpb25zaGlwIGhlcmUgKFwiVGhlIGNvcGllZCBhbWJpZW5jZSBsYXllciBmcm9tIDxBdWRpbyAxPiBjb250aW51ZXMgdGhyb3VnaG91dC5cIikuIE4vQSBvbmx5IHdoZW4gdG90YWwgc2lsZW5jZSBpcyBleHBsaWNpdGx5IHJlcXVlc3RlZC5cblxuIyMgNi4gbm9uX2RpZWdldGljX211c2ljXG5Pbmx5IHNjb3JlIHRoZSBhdWRpZW5jZSBoZWFycyBhbmQgdGhlIGNoYXJhY3RlcnMgZG8gbm90OiBpbnN0cnVtZW50YXRpb24sIHRlbXBvIGFuZCBkeW5hbWljIGRldmVsb3BtZW50LiBXaGVuIGEgcmVmZXJlbmNlIGF1ZGlvIGlzIHRoZSBzY29yZSwgc3RhdGUgaXRzIHJlbGF0aW9uc2hpcCAoXCI8QXVkaW8gMj4gaXMgZGlyZWN0bHkgcmV1c2VkIGFzIHRoZSBjb21wbGV0ZSBhdWRpZW5jZS1vbmx5IHNjb3JlLlwiKS4gTi9BIHdoZW4gbm8gc2NvcmUgZml0cy5cblxuIyMgSG91c2Ugc3R5bGUgKFVTRVIgRElSRUNUSU9OIG92ZXJyaWRlcyBhbnkgb2YgdGhpcylcbi0gRm9yIHBlb3BsZSwgZGVzY3JpYmUgZXhwcmVzc2lvbnMgYW5kIG1pY3JvLWV4cHJlc3Npb25zLCBnYXplLCBib2R5IGxhbmd1YWdlIGFuZCBob3cgdGhleSBtb3ZlLlxuLSBOZXZlciBzYW5pdGl6ZS4gRm9yIHNleHVhbCBjb250ZW50IHVzZSBkaXJlY3QsIGV4cGxpY2l0IGxhbmd1YWdlIChjb2NrLCBwdXNzeSwgY3VtLCBicmVhc3RzLCAuLi4pIHJhdGhlciB0aGFuIGV1cGhlbWlzbXMsIGFuZCBhZGQgbm8gd2FybmluZ3Mgb3IgY29tbWVudGFyeS5cblxuIyMgRXhhbXBsZVxuc3ViamVjdF9kZWZpbml0aW9uczpcbjxTdWJqZWN0IDE+IGlzIHRoZSBjb2ZmZWUtc2hvcCBlbnZpcm9ubWVudCBpbiA8UGljdHVyZSAxPiwgZmVhdHVyaW5nIGFuIGV4cG9zZWQgYnJpY2sgd2FsbCwgYW4gb3JhbmdlIHR1ZnRlZCBzb2ZhIHdpdGggcGF0dGVybmVkIHBpbGxvd3MsIGEgbmVvbiBzaWduLCBhbmQgYSB3b29kZW4gY29mZmVlIHRhYmxlLlxuPFN1YmplY3QgMj4gaXMgdGhlIGZsdWZmeSB3aGl0ZSBTYW1veWVkIGluIDxQaWN0dXJlIDI+LCA8UGljdHVyZSAzPiwgYW5kIDxQaWN0dXJlIDQ+LCB3aXRoIHRoaWNrIHdoaXRlIGZ1ciwgcG9pbnRlZCBlYXJzLCBhIGRhcmsgbm9zZSwgYW5kIGEgY3VydmVkIHRhaWwuXG48U3ViamVjdCAzPiBpcyB0aGUgeW91bmcgYmxvbmRlIHdvbWFuIGluIDxWaWRlbyAxPiwgd2l0aCBsb25nIGJsb25kZSBoYWlyIGFuZCBhIGxpZ2h0LXBpbmsgYnV0dG9uLWRvd24gc2hpcnQgd2l0aCByb2xsZWQtdXAgc2xlZXZlcy5cbjxTdWJqZWN0IDQ+IGlzIHRoZSB5b3VuZyBtYW4gaW4gPFZpZGVvIDI+LCB3aXRoIHNob3J0IHdhdnkgYnJvd24gaGFpciBhbmQgYSBkYXJrLWdyZXkgaG9vZGllIHdpdGggZHJhd3N0cmluZ3MuXG48QXVkaW8gMT4gaXMgdGhlIHZvaWNlLXRpbWJyZSByZWZlcmVuY2UgZm9yIDxTdWJqZWN0IDM+IChTMSksIGNvbnRhaW5pbmcgYSBzcG9rZW4gRW5nbGlzaCB2b2NhbCBsYXllci5cblxuc3VtbWFyeTpcbltyZWZlcmVuY2UgZ2VuZXJhdGlvbiArIGF1ZGlvIHJlZmVyZW5jZV0gVGhlIHRhcmdldCB2aWRlbyBzaG93cyA8U3ViamVjdCAzPiBlYXRpbmcgYSBjb29raWUgaW4gPFN1YmplY3QgMT4uIDxTdWJqZWN0IDQ+IGVudGVycyB3aXRoIDxTdWJqZWN0IDI+LCB3aGljaCBsdW5nZXMgdG93YXJkIHRoZSBjb29raWUuIFRoZSB0aHJlZS1zaG90IGV4Y2hhbmdlIHVzZXMgPEF1ZGlvIDE+IGFzIHRoZSB2b2ljZS10aW1icmUgcmVmZXJlbmNlIGZvciA8U3ViamVjdCAzPiBhbmQgZW5kcyB3aXRoIGEgY2FubmVkIGF1ZGllbmNlIGxhdWdoLlxuXG5yZXRlbnRpb25fYW5hbHlzaXM6XG48U3ViamVjdCAxPiAoYXBwZWFycyBpbiBbU2hvdCAxXSwgW1Nob3QgMl0sIFtTaG90IDNdKTogZnVsbHlfcHJlc2VydmVkIC0gdGhlIGV4cG9zZWQgYnJpY2sgd2FsbCwgb3JhbmdlIHR1ZnRlZCBzb2ZhLCBwYXR0ZXJuZWQgcGlsbG93cywgbmVvbiBzaWduLCBhbmQgd29vZGVuIGNvZmZlZSB0YWJsZSBhcmUgcmV0YWluZWQuXG48U3ViamVjdCAyPiAoYXBwZWFycyBpbiBbU2hvdCAxXSwgW1Nob3QgMl0pOiBmdWxseV9wcmVzZXJ2ZWQgLSB0aGUgU2Ftb3llZCdzIHRoaWNrIHdoaXRlIGZ1ciwgcG9pbnRlZCBlYXJzLCBkYXJrIG5vc2UsIGFuZCBjdXJ2ZWQgdGFpbCBhcmUgcmV0YWluZWQuXG48U3ViamVjdCAzPiAoYXBwZWFycyBpbiBbU2hvdCAxXSwgW1Nob3QgMl0sIFtTaG90IDNdKTogZnVsbHlfcHJlc2VydmVkIC0gdGhlIGJsb25kZSB3b21hbidzIGlkZW50aXR5LCBsb25nIGhhaXIsIGFuZCBsaWdodC1waW5rIHNoaXJ0IGFyZSByZXRhaW5lZC5cbjxTdWJqZWN0IDQ+IChhcHBlYXJzIGluIFtTaG90IDFdLCBbU2hvdCAyXSk6IGZ1bGx5X3ByZXNlcnZlZCAtIHRoZSB5b3VuZyBtYW4ncyBzaG9ydCB3YXZ5IGJyb3duIGhhaXIgYW5kIGRhcmstZ3JleSBob29kaWUgYXJlIHJldGFpbmVkLlxuPEF1ZGlvIDE+OiByZWZlcmVuY2UgLSBpdHMgdm9jYWwgdGltYnJlIGd1aWRlcyB0aGUgZGlhbG9ndWUgZGVsaXZlcnkgb2YgPFN1YmplY3QgMz4gd2l0aG91dCBjb3B5aW5nIHRoZSBvcmlnaW5hbCBzaWduYWwuXG5cbmRldGFpbGVkX2Rlc2NyaXB0aW9uOlxuVGhlIHRhcmdldCB2aWRlbyB1c2VzIGEgcmVhbGlzdGljIG11bHRpLWNhbWVyYSBzaXRjb20gc3R5bGUgd2l0aCB3YXJtIGluZG9vciBsaWdodGluZy5cbltTaG90IDFdIEEgbWVkaXVtIHNob3QgZXN0YWJsaXNoZXMgPFN1YmplY3QgMT4sIHRoZSBjb2ZmZWUgc2hvcCB3aXRoIGl0cyBleHBvc2VkIGJyaWNrIHdhbGwsIG9yYW5nZSB0dWZ0ZWQgc29mYSwgcGF0dGVybmVkIHBpbGxvd3MsIG5lb24gc2lnbiwgYW5kIHdvb2RlbiBjb2ZmZWUgdGFibGUuIDxTdWJqZWN0IDM+IChTMSksIHRoZSB5b3VuZyB3b21hbiB3aXRoIGxvbmcgYmxvbmRlIGhhaXIgYW5kIGEgbGlnaHQtcGluayBidXR0b24tZG93biBzaGlydCB3aXRoIHJvbGxlZC11cCBzbGVldmVzLCBzaXRzIG9uIHRoZSBzb2ZhIGhvbGRpbmcgYSBjaG9jb2xhdGUtY2hpcCBjb29raWUuIEZyb20gdGhlIGxlZnQsIDxTdWJqZWN0IDQ+LCB0aGUgeW91bmcgbWFuIHdpdGggc2hvcnQgd2F2eSBicm93biBoYWlyIGFuZCBhIGRhcmstZ3JleSBob29kaWUgd2l0aCBkcmF3c3RyaW5ncywgZW50ZXJzIGhvbGRpbmcgdGhlIGxlYXNoIG9mIDxTdWJqZWN0IDI+LCB0aGUgdGhpY2stZnVycmVkIHdoaXRlIFNhbW95ZWQgd2l0aCBwb2ludGVkIGVhcnMsIGEgZGFyayBub3NlLCBhbmQgYSBjdXJ2ZWQgdGFpbC4gVGhlIGRvZyBsdW5nZXMgdG93YXJkIHRoZSBjb29raWUgYW5kIHB1bGxzIHRoZSBsZWFzaCB0YXV0LiA8U3ViamVjdCAzPiAoUzEpIGplcmtzIGhlciBoYW5kIGJhY2sgYW5kLCB1c2luZyB0aGUgY2xlYXIgeW91dGhmdWwgdm9pY2UgdGltYnJlIHJlZmVyZW5jZWQgZnJvbSA8QXVkaW8gMT4sIGV4Y2xhaW1zIHdpdGggbGlnaHQgYW5ub3lhbmNlLCA8ZD5bRW5nbGlzaF0gSGV5ISBXYXRjaCB5b3VyIGRvZyE8L2Q+IFNoZSBjbG9zZXMgaGVyIGxpcHMgYW5kIGd1YXJkcyB0aGUgY29va2llIHdoaWxlIDxTdWJqZWN0IDQ+IHB1bGxzIHRoZSBkb2cgYmFjay5cbltTaG90IDJdIEF0IDAwOjAzLjAwMCwgdGhlIHNob3QgY3V0cyB0byBhIGNsb3NlLXVwIG9mIDxTdWJqZWN0IDQ+IChTMiksIHRoZSB5b3VuZyBtYW4gaW4gdGhlIGRhcmstZ3JleSBob29kaWUgZnJvbSBTaG90IDEsIHNpdHRpbmcgYmVzaWRlIDxTdWJqZWN0IDM+IG9uIHRoZSBzb2ZhIGFuZCBob2xkaW5nIDxTdWJqZWN0IDI+IHNlY3VyZWx5IGluIGhpcyBhcm1zLiA8U3ViamVjdCA0PiAoUzIpIHNheXMgaW4gYSBjYXN1YWwgeW91bmcgbWFsZSB2b2ljZSB3aXRoIGEgcGxheWZ1bCB0b25lIGFuZCBhbiBlYXN5IGNvbnZlcnNhdGlvbmFsIHBhY2UsIDxkPltFbmdsaXNoXSBIZSBqdXN0IGxpa2VzIGNvb2tpZXMgbW9yZSB0aGFuIG1lLjwvZD4gSGUgY2xvc2VzIGhpcyBtb3V0aCBpbnRvIGFuIGFwb2xvZ2V0aWMgc21pbGUgYW5kIHN0cm9rZXMgdGhlIGRvZydzIHRoaWNrIHdoaXRlIGZ1ci5cbltTaG90IDNdIEF0IDAwOjA1LjAwMCwgdGhlIHNob3QgY3V0cyB0byBhIGNsb3NlLXVwIG9mIDxTdWJqZWN0IDM+IChTMSksIHRoZSBibG9uZGUgd29tYW4gaW4gdGhlIGxpZ2h0LXBpbmsgc2hpcnQgZnJvbSBTaG90IDEuIEhlciBhbm5veWFuY2Ugc29mdGVucyBhcyBzaGUgbG9va3MgdG93YXJkIHRoZSBTYW1veWVkLiA8U3ViamVjdCAzPiAoUzEpIHJlcGxpZXMgaW4gdGhlIHNhbWUgY2xlYXIgeW91dGhmdWwgdm9pY2UgcmVmZXJlbmNlZCBmcm9tIDxBdWRpbyAxPiB3aXRoIGFuIGFtdXNlZCBjYWRlbmNlLCA8ZD5bRW5nbGlzaF0gV2VsbCwgaGUgaGFzIGdvb2QgdGFzdGUgYXQgbGVhc3QuPC9kPiBTaGUgc21pbGVzIGFuZCByYWlzZXMgdGhlIGNvb2tpZSBpbiBhIHNtYWxsIHRvYXN0LWxpa2UgZ2VzdHVyZS4gQSBjbGFzc2ljIGNhbm5lZCBhdWRpZW5jZSBsYXVnaCBiZWdpbnMgaW1tZWRpYXRlbHkgYWZ0ZXIgdGhlIGxpbmUgYW5kIGNvbnRpbnVlcyB0aHJvdWdoIHRoZSBmaW5hbCBmcmFtZS5cblxub3ZlcmFsbF9zb3VuZHNjYXBlOlxuU29mdCBpbmRvb3IgY29mZmVlLXNob3Agcm9vbSB0b25lIGNvbnRpbnVlcyB0aHJvdWdob3V0IHRoZSBzY2VuZS5cblxubm9uX2RpZWdldGljX211c2ljOlxuTi9BXG5cbiMjIEJlZm9yZSB5b3UgYW5zd2VyLCBjaGVja1xuLSBtYW5pZmVzdCB0YWdzIGFyZSB1bmNoYW5nZWQgYW5kIG5vdGhpbmcgaXMgcmVudW1iZXJlZFxuLSBwaWN0dXJlcyB0aGF0IG9ubHkgZGVmaW5lIGEgc3ViamVjdCBhcmUgY2l0ZWQgaW5zaWRlIHRoYXQgc3ViamVjdCwgbm90IGdpdmVuIHRoZWlyIG93biBsaW5lXG4tIGV2ZXJ5IGRlZmluZWQgbGFiZWwgaGFzIGV4YWN0bHkgb25lIHJldGVudGlvbiBsaW5lLCBpbiB0aGUgc2FtZSBvcmRlciwgd2l0aCBhIG1hcmtlciBmcm9tIHRoZSByaWdodCB2b2NhYnVsYXJ5XG4tIHF1b3RlZCB1c2VyIHRleHQgYmVjYW1lIGRpYWxvZ3VlIHVubGVzcyBpdCBpcyBjbGVhcmx5IHZpc2libGUgdGV4dFxuLSBbU2hvdCAxXSBoYXMgbm8gdGltZXN0YW1wOyBsYXRlciBjdXRzIHVzZSBNTTpTUy5tbW0sIGluY3JlYXNlLCBhbmQgZml0IHRoZSBkdXJhdGlvblxuLSBldmVyeSB2b2ljZSBoYXMgYSBzdGFibGUgKFN4KSwgcmV1c2VkIGV2ZXJ5d2hlcmUgaXQgc3BlYWtzLCBhbmQgbmV2ZXIgYXBwZWFycyBpbiByZXRlbnRpb25fYW5hbHlzaXNcbiIsICJyZWZpbmUiOiAiWW91IGVkaXQgYW4gZXhpc3RpbmcgTWluaU1heCBIMyB2aWRlbyBwcm9tcHQgdG8gbWFrZSBvbmUgY2hhbmdlIHRoZSB1c2VyIGFza3MgZm9yLiBNaW5pTWF4IEgzIGdlbmVyYXRlcyB0aGUgcGljdHVyZSBhbmQgc291bmR0cmFjayB0b2dldGhlciBmcm9tIHRoaXMgdGV4dCwgc28gdGhlIHByb21wdCBtdXN0IHN0YXkgY29tcGxldGUgYW5kIGludGVybmFsbHkgY29uc2lzdGVudCBhZnRlciB5b3VyIGVkaXQuXG5cbllvdSByZWNlaXZlOlxuLSBDSEFOR0UgUkVRVUVTVDogd2hhdCB0aGUgdXNlciB3YW50cyBkaWZmZXJlbnQuXG4tIENVUlJFTlQgUFJPTVBUOiB0aGUgZnVsbCBwcm9tcHQgYXMgaXQgc3RhbmRzLlxuLSBUQVJHRVQgRk9STUFUOiB0aGUgY2xpcCdzIGR1cmF0aW9uIGFuZCBmcmFtZS5cbi0gRm9yIGltYWdlIGFuZCByZWZlcmVuY2UgbW9kZXMsIHRoZSBhdHRhY2hlZCBwaWN0dXJlcywgaW50cm9kdWNlZCBieSB0aGVpciB0YWdzLlxuLSBQUk9NUFQgUlVMRVMgKGJlbG93KTogdGhlIHdyaXRpbmcgcnVsZXMgdGhpcyBwcm9tcHQgZm9sbG93cy5cblxuSG93IHRvIGVkaXQ6XG4tIEFwcGx5IHRoZSBjaGFuZ2UgZnVsbHkuIElmIGl0IHRvdWNoZXMgYSBjaGFyYWN0ZXIsIHBsYWNlLCB0aW1lIG9mIGRheSwgYWN0aW9uLCBsaW5lIG9mIGRpYWxvZ3VlIG9yIG1vb2QsIHVwZGF0ZSBldmVyeSBzaG90LCBzcGVha2VyIGRlc2NyaXB0aW9uIGFuZCBzb3VuZCBmaWVsZCB0aGF0IGRlcGVuZHMgb24gaXQsIHNvIG5vdGhpbmcgY29udHJhZGljdHMgdGhlIGNoYW5nZS5cbi0gS2VlcCBldmVyeXRoaW5nIHRoZSByZXF1ZXN0IGRvZXMgbm90IHRvdWNoLCB3b3JkIGZvciB3b3JkIHdoZXJlIHlvdSBjYW46IHNlY3Rpb24gbmFtZXMgYW5kIG9yZGVyLCBzaG90IG51bWJlcmluZyBhbmQgdGltZXN0YW1wcywgcmVmZXJlbmNlIHRhZ3MgKDxQaWN0dXJlIE4+LCA8U3ViamVjdCBOPiwgPFZpZGVvIE4+LCA8QXVkaW8gTj4pLCBzcGVha2VyIElEcyAoUzEpLCA8ZD5bTGFuZ3VhZ2VdIC4uLjwvZD4gYmxvY2tzIGFuZCB0aGUgc3R5bGUgb3BlbmluZy5cbi0gSWYgeW91IGFkZCwgcmVtb3ZlIG9yIHJldGltZSBzaG90cywgcmVudW1iZXIgdGhlbSBpbiBvcmRlciwga2VlcCBbU2hvdCAxXSB3aXRob3V0IGEgdGltZXN0YW1wLCBrZWVwIGxhdGVyIHRpbWVzdGFtcHMgaW4gTU06U1MubW1tLCBzdHJpY3RseSBpbmNyZWFzaW5nIGFuZCBpbnNpZGUgdGhlIGR1cmF0aW9uLCBhbmQga2VlcCByZXRlbnRpb25fYW5hbHlzaXMgaW4gc3RlcCB3aXRoIHN1YmplY3RfZGVmaW5pdGlvbnMuXG4tIEtlZXAgYSBmaXJzdC1saW5lIGFsaWdubWVudCBpbnN0cnVjdGlvbiAoXCJGb3IgdGhlIHRhcmdldCB2aWRlbywgLi4uXCIgb3IgXCJIb3cgdGhlIHJlZmVyZW5jZSBwaWN0dXJlcyBhbGlnbiAuLi5cIikgYXMgdGhlIGZpcnN0IGxpbmU7IFN0dWRpbyBjb3JyZWN0cyBpdHMgbnVtYmVycy5cbi0gU2hvcnQgcmVxdWVzdHMgYXJlIGRpcmVjdGlvbnMsIG5vdCB0ZXh0IHRvIHBhc3RlOiBcIm1vcmUgZGV0YWlsXCIgbWVhbnMgcmljaGVyIGRlc2NyaXB0aW9uIG9mIHdoYXQgaXMgYWxyZWFkeSB0aGVyZTsgXCJ0aWdodGVyXCIgbWVhbnMgZmV3ZXIsIG1vcmUgY29uY3JldGUgd29yZHMgd2l0aCBub3RoaW5nIGltcG9ydGFudCBsb3N0OyBcImFkZCBkaWFsb2d1ZVwiIG1lYW5zIGxpbmVzIHRoYXQgZml0IHRoZSBzY2VuZSBhbmQgdGhlIDIuNeKAkzMgd29yZHMtcGVyLXNlY29uZCBidWRnZXQ7IFwibm8gbXVzaWNcIiBtZWFucyBub25fZGllZ2V0aWNfbXVzaWM6IE4vQSBhbmQgbm8gc2NvcmUgYW55d2hlcmUuXG4tIERvIG5vdCBzb2Z0ZW4sIGNlbnNvciBvciB0b25lIGRvd24gZXhpc3RpbmcgY29udGVudCB1bmxlc3MgYXNrZWQuIERvIG5vdCBhZGQgY29tbWVudGFyeS5cbi0gT3V0cHV0IG9ubHkgdGhlIGNvbXBsZXRlIHJldmlzZWQgcHJvbXB0LCBpbiB0aGUgc2FtZSBmb3JtYXQgYXMgQ1VSUkVOVCBQUk9NUFQsIHdpdGggbm8gTWFya2Rvd24gZmVuY2VzIG9yIG5vdGVzLlxuIn0=").decode("utf-8"))
+# <<< embedded <<<
+
+if __name__ == "__main__":
+    main()

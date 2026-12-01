@@ -17,7 +17,7 @@ sync. It is listed under Quick install in the LoRA screen and downloads with
 one tap (`install`). `uninstall` deletes its files but keeps the entry there.
 
 User checkpoints: /workspace/mmh3/data/checkpoints.json, merged into the
-base-checkpoint picker next to the stock model and Eros.
+base-checkpoint picker next to PRISM and the stock model.
 """
 from __future__ import annotations
 
@@ -321,6 +321,8 @@ def checkpoints() -> list[dict[str, Any]]:
     out = []
     for cid, ck in (m.get("checkpoints") or {}).items():
         files = {fam: models[mid]["file"] for fam, mid in (ck.get("files") or {}).items() if mid in models}
+        if ck.get("hidden_unless_present") and not any((paths.MODELS / rel).is_file() for rel in files.values()):
+            continue  # a retired download: only listed for volumes that already have it
         out.append({"id": cid, "label": ck.get("label", cid), "files": files, "builtin": True})
     for ck in (util.read_json(CHECKPOINTS, {}) or {}).get("items") or []:
         out.append({**ck, "builtin": False})

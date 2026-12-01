@@ -21,8 +21,13 @@ from . import civitai, paths, util
 
 STATUS = paths.STATE / "workflows.json"
 MODEL_EXT = (".safetensors", ".gguf", ".ckpt", ".pt", ".pth", ".bin", ".sft")
-# Frontend-only node types that never appear in /object_info.
-UI_ONLY = {"Note", "MarkdownNote", "Reroute", "PrimitiveNode", "GroupNode", "Comment"}
+# Frontend-only node types that never appear in /object_info: ComfyUI's own, and rgthree's
+# "virtual" nodes (isVirtualNode in its web code), which only steer other nodes in the editor.
+UI_ONLY = {"Note", "MarkdownNote", "Reroute", "PrimitiveNode", "GroupNode", "Comment",
+           "Mute / Bypass Relay (rgthree)", "Mute / Bypass Repeater (rgthree)", "Fast Muter (rgthree)",
+           "Fast Bypasser (rgthree)", "Fast Groups Muter (rgthree)", "Fast Groups Bypasser (rgthree)",
+           "Fast Actions Button (rgthree)", "Label (rgthree)", "Bookmark (rgthree)", "Reroute (rgthree)",
+           "Node Collector (rgthree)", "Random Unmuter (rgthree)"}
 log = util.setup_logging("workflows")
 
 

@@ -188,7 +188,7 @@ def test_checkpoints_include_builtins_and_user(workspace):
     util.write_json(loras.CHECKPOINTS, {"items": [{"id": "civ1", "label": "Mine", "version_id": 1,
                                                    "files": {"fl2v": "diffusion_models/mine.safetensors"}}]})
     ids = {c["id"]: c for c in loras.checkpoints()}
-    assert {"stock", "eros", "civ1"} <= set(ids)
+    assert {"prism", "stock", "civ1"} <= set(ids) and "eros" not in ids  # Eros beta5: only if on disk
     assert loras.checkpoint_file("stock", "ref2v").endswith("ref2va_pruned_int8_convrot.safetensors")
     assert loras.checkpoint_file("civ1", "ref2v") is None
 
@@ -578,6 +578,10 @@ def test_workflows_install_from_civitai_and_keep_your_edits(workspace, monkeypat
             return {"nodes": [{"type": "VAELoader", "widgets_values": ["x.safetensors"]}]}
 
     calls = []
+    real = workflows.manifest()
+    civ_entry = {"id": "civ_test", "title": "A CivitAI workflow", "filename": "CivitAI test.json",
+                 "civitai": {"version_id": 123, "file_id": 456}, "needs": []}
+    monkeypatch.setattr(workflows, "manifest", lambda: {**real, "workflows": real["workflows"] + [civ_entry]})
     monkeypatch.setattr(workflows.requests, "get", lambda url, **kw: calls.append(url) or Resp())
     monkeypatch.delenv("CIVITAI_TOKEN", raising=False)
     workflows.fetch()
@@ -849,3 +853,26 @@ def test_a_restart_clears_a_stale_switching_note(workspace):
     asyncio.run(go())
     assert (r.jobs["s1"]["status"], r.jobs["s1"]["note"]) == ("queued", "")
     jobs.JOBS_FILE.unlink(missing_ok=True)
+
+
+def test_continuation_cuts_the_tail_and_frames_for_continue_and_loop(workspace):
+    import subprocess
+
+    from studio import media
+
+    out = paths.OUTPUT / "MMH3" / "R2V_00777-audio.mp4"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x112:rate=24:duration=5",
+                    "-f", "lavfi", "-i", "sine=frequency=330:duration=5", "-shortest", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", str(out)], check=True)
+    r = library.continuation("MMH3/R2V_00777-audio.mp4", "output", seconds=2, sound=True, loop=True)
+    seg = media.probe(paths.INPUT / r["video"])
+    assert abs(seg["duration"] - 2.0) < 0.15 and seg["has_audio"] and r["has_audio"]
+    assert (paths.INPUT / r["last_frame"]).stat().st_size > 0 and (paths.INPUT / r["first_frame"]).stat().st_size > 0
+    meta = library._asset_meta()
+    assert meta[r["video"]]["nickname"] == "R2V_00777-audio · last 2s" and meta[r["video"]]["has_audio"] is True
+    mute = library.continuation("MMH3/R2V_00777-audio.mp4", "output", seconds=99, sound=False)
+    assert "first_frame" not in mute and not mute["has_audio"] and mute["seconds"] <= 5.1
+    assert not media.probe(paths.INPUT / mute["video"])["has_audio"]
+    with pytest.raises(library.LibraryError):
+        library.continuation(r["last_frame"], "input")  # a picture can't be continued

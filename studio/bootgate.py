@@ -76,7 +76,10 @@ def core_share() -> float:
     """Share (by size) of the core models already on disk, 0..1."""
     from . import provision
 
-    models = [e for e in (provision.manifest().get("models") or {}).values() if e.get("group", "core") == "core"]
+    # Only what generation needs (used_by): an optional core download like PRISM, new to an existing
+    # volume, must not make that volume look half-copied.
+    models = [e for e in (provision.manifest().get("models") or {}).values()
+              if e.get("group", "core") == "core" and e.get("used_by")]
     want = sum(float(e.get("min_mb", 1)) for e in models) or 1.0
     have = sum(float(e.get("min_mb", 1)) for e in models if provision.is_present(e))
     return have / want

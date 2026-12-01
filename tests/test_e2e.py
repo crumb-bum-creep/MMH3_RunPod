@@ -261,3 +261,23 @@ def test_add_by_link_validates_before_any_download(stack):
     assert r["http"] in (400, 502) and "link" in r["error"]
     r = stack.call("/api/install", {"text": "https://example.com/model.gguf", "kind": "lora"})
     assert r["http"] in (400, 502) and ".safetensors" in r["error"]
+
+
+def test_batch_import_and_queue_end_to_end(stack):
+    import requests
+
+    demo = ROOT / "tests" / "fixtures" / "demo.mmh3batch.zip"
+    with demo.open("rb") as f:
+        r = requests.post(f"http://127.0.0.1:{stack.studio_port}/api/batches/import",
+                          files={"file": ("demo.mmh3batch.zip", f, "application/zip")}, timeout=60).json()
+    assert not r["errors"] and r["imported"][0]["name"] == "Rainy city demo"
+    bid = r["imported"][0]["id"]
+    d = stack.call(f"/api/batches/{bid}")
+    assert len(d["batch"]["items"]) == 4 and [i["can_queue"] for i in d["items"]] == [True, True, True, True]
+    finals = [it["id"] for it in d["batch"]["items"] if it["prompt_mode"] == "final" and it["enabled"]]
+    q = stack.call(f"/api/batches/{bid}/queue", {"checkpoint": "stock", "megapixels": 0.5, "items": finals})
+    assert q["jobs"] == 2 and not [k for k, v in q["skipped"].items() if v not in ("disabled", "not selected")]
+    done = stack.wait_done([j for ids in q["items"].values() for j in ids])
+    assert all(j["status"] == "done" for j in done), done
+    assert {j["batch"]["name"] for j in done} == {"Rainy city demo"}
+    assert stack.call("/api/batches")["items"][0]["last_run"]["jobs"] == 2

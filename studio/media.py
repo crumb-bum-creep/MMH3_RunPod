@@ -75,6 +75,35 @@ def video_thumb(src: Path, dst: Path, size: int = 360, at: float = 0.5) -> bool:
         return False
 
 
+def cut(src: Path, dst: Path, start: float, seconds: float, keep_audio: bool = True) -> bool:
+    """Write [start, start + seconds) of a video as an H.264 mp4 (re-encoded, so the cut is exact)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(".part.mp4")
+    cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, start):.3f}", "-i", str(src), "-t", f"{seconds:.3f}",
+           "-map", "0:v:0", *(["-map", "0:a:0?"] if keep_audio else ["-an"]),
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-pix_fmt", "yuv420p",
+           *(["-c:a", "aac", "-b:a", "192k"] if keep_audio else []), "-movflags", "+faststart", str(tmp)]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=300, check=True)
+        if not tmp.exists() or tmp.stat().st_size == 0:
+            return False
+        tmp.replace(dst)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        tmp.unlink(missing_ok=True)
+        return False
+
+
+def first_frame(src: Path, dst: Path) -> bool:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-frames:v", "1", str(dst)],
+                       capture_output=True, timeout=60, check=True)
+        return dst.exists() and dst.stat().st_size > 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def last_frame(src: Path, dst: Path) -> bool:
     """Write the final frame of a video as PNG (for 'continue from last frame')."""
     dst.parent.mkdir(parents=True, exist_ok=True)

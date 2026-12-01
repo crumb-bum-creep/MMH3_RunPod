@@ -470,3 +470,13 @@ details.more[open] > summary svg { transform: rotate(90deg); }
 .subj-ref input { font-size: 12px; padding: 6px 8px; min-height: 32px; }
 .var-row { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent); }
 .var-pick { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+
+/* Batches */
+.batch-items > .bitem { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; }
+.bitem.off { opacity: .7; }
+.bthumb { width: 48px; height: 48px; border-radius: 9px; overflow: hidden; background: var(--bg-3); flex: none; display: grid; place-items: center; color: var(--ink-3); font-weight: 700; }
+.bthumb img { width: 100%; height: 100%; object-fit: cover; }
+.btitle { font-weight: 650; font-size: 14px; }
+.bchips .fam { margin-top: 3px; }
+.btext { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; background: none; border: 0; padding: 0; margin-top: 4px; color: var(--ink-2); font: inherit; font-size: 13px; text-align: left; cursor: pointer; white-space: pre-wrap; overflow-wrap: anywhere; width: 100%; }
+.btext.open { display: block; -webkit-line-clamp: unset; }

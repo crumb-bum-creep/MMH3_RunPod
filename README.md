@@ -23,11 +23,12 @@ stays available on 8188.
    | `HF_TOKEN` | Optional. Faster, rate-limit-free model downloads |
    | `MMH3_PASSWORD` | Optional. Puts a login on Studio. Recommended, since pod URLs are public. |
    | `JUPYTER_TOKEN` | Optional. Puts a login on JupyterLab. |
-   | `MMH3_DOWNLOAD_EROS=true` | Optional. Downloads the Eros checkpoint at boot (also available as a button). |
    | `COMFY_EXTRA_ARGS` | Optional. Extra ComfyUI flags, appended last. |
 
 5. **First boot.** Open port 7860. Studio is up within seconds and shows download progress. You
-   can queue jobs right away; they start once their models are on disk.
+   can queue jobs right away; they start once their models are on disk. **PRISM** (Singularity v2 x
+   Eros Max, an R2V checkpoint) downloads first, so Reference mode on PRISM is ready before the stock
+   models finish.
 6. **Restarting a stopped pod that RunPod migrates.** The new pod can start before RunPod has finished
    copying your old `/workspace` over. Studio checks for that before downloading anything: if the
    models aren't on the volume yet, it watches for a short while, and while files keep arriving it
@@ -53,7 +54,7 @@ stays available on 8188.
 - **Library.** A contact sheet of every output, including those from the old build, with file
   names on the thumbnails and a NEW pill on clips you haven't opened yet. Open a clip to step
   through the rest (‹ ›, swipe or arrow keys), favorite it, group it, **Reuse** its exact settings,
-  **Continue** (its last frame becomes the next I2V start), use it **as a reference**, download it
+  **Continue** (see below), use it **as a reference**, download it
   or delete it.
 - **References.** Upload images, clips and audio from your phone and save named **kits** of
   references to reuse in R2V. Tags like `<Picture 1>` are shown on each tile, and a clip's
@@ -66,9 +67,6 @@ stays available on 8188.
   (or a variant) in a finished prompt: its line and reference tags are rewritten in place, other tags
   are renumbered if they move, and anything of the old subject still mentioned is listed, with
   *Tidy with AI* to fix just that. Plain references and kits work exactly as before.
-- **Image editing (ComfyUI).** Open ComfyUI on 8188 → Workflows → *Studio extras* for the MiniMax
-  H3 Image Editing workflows (v1 simple, v2 with references and the experimental image VAE). They
-  download on boot with `CIVITAI_TOKEN`; System → ComfyUI workflows shows anything they're missing.
 - **Eros two-pass workflows (ComfyUI).** LokkenJP's *H3 Turbo 2-Pass Eros b7* workflows (simple, and
   advanced with RefMods) are in the same *Studio extras* folder, with their node packs in the image.
   Their models (Eros beta7 fix1 HQ, 18.7 GB, plus the latent upscalers) are an optional download:
@@ -83,6 +81,14 @@ stays available on 8188.
   show their progress (Retry / Resume when needed). LoRAs set not to download on startup sit under
   **Quick install**, one tap away (`auto_install` in `loras.yaml`). No LoRAs are pre-listed.
 
+- **Continue a clip** (Library, or any uploaded video in References). *From its last frame* starts an
+  Image-mode clip on that frame. *Carry on the motion* sets up Reference mode with the clip's last few
+  seconds (you pick how many) as `<Video 1>` and its last frame as `<Picture 1>`, so movement, camera,
+  light and sound carry over. *Loop back to the start* also adds its first frame as `<Picture 2>`, where
+  the new clip has to end, so the two play back to back as a seamless loop.
+- **More → Batches.** Import batches planned on your computer (below), pick the base model, quality and
+  LoRAs, and queue them all at once.
+
 ## Prompt Lab: workshop prompts without a GPU
 
 `scripts/prompt_lab.py` is one file that runs on your own computer with plain Python 3.9+
@@ -93,6 +99,18 @@ Studio sends on the pod: the same system prompts, frame and duration block, keyf
 alignment line and reference tags. Saved prompts are in `prompt_lab_data/saved.json` next
 to the script; Copy one into Create when your pod is up. The system prompts are embedded;
 after changing `config/system_prompts.yaml`, run `python scripts/prompt_lab_sync.py`.
+
+## Batch Planner: plan whole batches without a GPU
+
+`scripts/batch_planner.py` is a one-file local app like Prompt Lab (`python scripts/batch_planner.py`,
+plain Python 3.9+). It keeps **batches**: lists of prompts with their frames and references, each with
+its mode, aspect, length and recipe, written now (Draft and Tweak ask OpenRouter the way Studio does) or
+left as an idea for the pod to draft. Export a batch as one `.mmh3batch.zip`, then in Studio open
+**More → Batches → Import** (or drop the zip into `/workspace/mmh3/batches/inbox/` and tap it there).
+Base model, megapixels and LoRAs are picked on the pod (starting from Create's current choices), and
+you can set one aspect or one recipe per mode for everything. **Length is fixed by the batch.**
+Re-importing an edited export updates the batch in place. Its files land in References.
+`python scripts/prompt_lab_sync.py` re-embeds the system prompts, recipes and turbo LoRAs into both tools.
 
 ## Recipes (`config/recipes.yaml`)
 
@@ -175,5 +193,5 @@ python scripts/validate_graphs.py --setup-dummies <ComfyUI dir>   # real ComfyUI
 
 The code layout is one module per job: `graph.py` builds the ComfyUI prompt, `recipes.py`,
 `jobs.py` (the queue), `prompting.py`, `library.py`, `loras.py` (catalog + downloads), `civitai.py`,
-`sources.py` (add by link), `subjects.py`, `provision.py`, `bootgate.py` (migration guard),
+`sources.py` (add by link), `subjects.py`, `batches.py`, `provision.py`, `bootgate.py` (migration guard),
 `supervisor.py`, `server.py`, and `web/` holds the phone app (no build step).

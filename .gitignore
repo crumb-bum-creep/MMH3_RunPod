@@ -35,3 +35,7 @@ venv/
 # Local captures
 captures/
 mmh3_capture_*.tar.gz
+
+# Local tools
+prompt_lab_data/
+mmh3_planner_data/

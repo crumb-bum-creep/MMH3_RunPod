@@ -4,11 +4,11 @@
 #
 # group:
 #   core  - downloaded automatically on every boot until present
-#   eros  - optional base checkpoint; downloaded when enabled in System or with
-#           MMH3_DOWNLOAD_EROS=true
+#   legacy - not downloaded any more; listed only when already on the volume
 #   lokken - models for the two-pass Eros ComfyUI workflows; downloaded once you
 #           tap Get models in System -> ComfyUI workflows
 # used_by: which generation families need the file (fl2v = T2V/I2V, ref2v = R2V)
+# priority: higher starts downloading first (default 0); then smaller files first.
 # role: turbo marks a turbo LoRA. A family only waits for the turbo LoRA its
 #       recipe uses, so a new one downloading never blocks the others.
 
@@ -101,21 +101,23 @@ models:
     label: Ref2V turbo 4-step v0.1
     min_mb: 1000
 
-  h3_image_vae:
-    # Experimental single-image H3 VAE (Mamad8), for the Image editing v2 workflow.
-    # Images only: never a replacement for the video VAE.
-    file: vae/minimax_h3_t1_image_vae_step1597.safetensors
-    hf: Mamad8/MiniMax-H3-Image-VAE
-    path: minimax_h3_t1_image_vae_step1597.safetensors
+  prism_int8:
+    # Singularity v2 x 10Eros Max PRISM (R2V merge, INT8; part of it is Eros beta7's 8-step turbo).
+    # The same file as civitai.red/models/3019421 (version 3428119), SHA-256 a8023aa1...
+    file: diffusion_models/Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors
+    hf: OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM
+    path: Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors
     group: core
+    priority: 10         # downloads first, so R2V on PRISM is ready before the stock models
     used_by: []
-    min_mb: 4900
+    min_mb: 18000
 
   eros_beta5_int8:
+    # No longer offered or downloaded; kept so a volume that already has it can still pick it.
     file: diffusion_models/10Eros_Max_h3_hybrid_beta5_int8.safetensors
     hf: TenStrip/10Eros-Max
     path: 10Eros_Max_h3_hybrid_beta5_int8.safetensors
-    group: eros
+    group: legacy
     used_by: []
     min_mb: 1000
 
@@ -149,6 +151,10 @@ models:
 # Base checkpoints selectable per generation. "stock" picks the family's own
 # diffusion model; any other entry replaces it for every family it lists.
 checkpoints:
+  prism:
+    label: PRISM (Singularity v2 x Eros Max, R2V)
+    files:
+      ref2v: prism_int8
   stock:
     label: Stock H3 (INT8 ConvRot)
     files:
@@ -156,6 +162,7 @@ checkpoints:
       ref2v: ref2va_int8
   eros:
     label: Eros Max beta5 (INT8)
+    hidden_unless_present: true
     files:
       fl2v: eros_beta5_int8
       ref2v: eros_beta5_int8

@@ -73,6 +73,7 @@ class Runner:
         self._dirty = False
         self._last_idle_free = 0.0
         self._last_finished = 0.0
+        self._last_created = 0.0
         self._tasks: list[asyncio.Task] = []
 
     # ------------------------------------------------------------------ lifecycle
@@ -165,6 +166,8 @@ class Runner:
             overrides = {}  # a comparison is between the named recipes as written
         else:
             recipe_ids = [form.get("recipe_id") or None]
+        inline = form.get("recipe_inline") if isinstance(form.get("recipe_inline"), dict) and not form.get("compare") else None
+        batch = form.get("batch") if isinstance(form.get("batch"), dict) else None
         count = 1 if form.get("compare") else max(1, min(4, int(form.get("count") or 1)))
         seed_in = form.get("seed")
         base_seed = int(seed_in) if seed_in not in (None, "", "random") else new_seed()
@@ -174,9 +177,12 @@ class Runner:
         for n in range(count):
             seed = base_seed if n == 0 else new_seed()
             for rid in recipe_ids:
-                recipe = recipes.resolve(mode, rid, overrides)
+                recipe = (recipes.inline(mode, inline, inline.get("label")) if inline
+                          else recipes.resolve(mode, rid, overrides))
+                stamp = max(_now(), self._last_created + 1e-3)  # successive submits keep their order
+                self._last_created = stamp
                 job = {
-                    "id": uuid.uuid4().hex[:12], "created": _now(), "updated": _now(),
+                    "id": uuid.uuid4().hex[:12], "created": stamp, "updated": _now(),
                     "status": "queued", "mode": mode, "family": family,
                     "prompt_mode": "auto" if (not prompt and idea) else ("auto" if form.get("prompt_mode") == "auto" else "manual"),
                     "idea": idea, "prompt": prompt, "aspect": aspect, "megapixels": mp, "duration": duration,
@@ -190,6 +196,10 @@ class Runner:
                     "compare": bool(form.get("compare")), "label": recipe.get("label") or recipe["id"],
                     "stage": "", "note": "", "error": None, "step": 0, "total_steps": 0,
                 }
+                if inline:
+                    job["recipe_inline"] = inline
+                if batch:
+                    job["batch"] = {k: batch.get(k) for k in ("id", "item", "name")}
                 self.jobs[job["id"]] = job
                 created.append(job)
         self._save()
@@ -250,7 +260,7 @@ class Runner:
         job = self._get(job_id)
         form = {k: job.get(k) for k in ("mode", "idea", "prompt", "aspect", "megapixels", "duration",
                                          "checkpoint", "start_image", "end_image", "refs", "subjects",
-                                         "recipe_id", "overrides", "seed", "prompt_mode")}
+                                         "recipe_id", "overrides", "seed", "prompt_mode", "recipe_inline", "batch")}
         form["loras"] = job.get("lora_picks") or job.get("loras") or []
         return self.submit(form)
 
@@ -284,7 +294,8 @@ class Runner:
             "id", "status", "mode", "idea", "prompt", "aspect", "megapixels", "duration", "seed", "checkpoint",
             "recipe_id", "label", "group", "compare", "stage", "note", "error", "step", "total_steps",
             "avg_step_ms", "created", "started", "finished", "output", "loras", "refs", "start_image",
-            "end_image", "prompt_mode", "overrides", "timings", "eta", "lora_picks", "recipe")}
+            "end_image", "prompt_mode", "overrides", "timings", "eta", "lora_picks", "recipe", "batch",
+            "recipe_inline", "subjects")}
         out["preview_seq"] = seq
         out["preview_mime"] = mime.split(";")[0] if seq else ""
         return out
@@ -619,6 +630,7 @@ class Runner:
             "loras": job["loras"], "lora_picks": job.get("lora_picks") or [], "start_image": job["start_image"], "end_image": job["end_image"],
             "refs": job["refs"], "reference_tags": graph.reference_tags(job["refs"]) if job["refs"] else [],
             "subjects": job.get("subjects") or [],
+            "batch": job.get("batch"), "recipe_inline": job.get("recipe_inline"),
             "group": job.get("group"), "compare": job.get("compare"), "label": job.get("label"),
             "prompt_id": job.get("prompt_id"), "created": job["created"], "started": job.get("started"),
             "finished": finished, "timings": timings,

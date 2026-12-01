@@ -757,7 +757,7 @@ function bindCreate() {
   });
 
   // loras
-  $("#addLora").onclick = openLoraPicker;
+  $("#addLora").onclick = () => openLoraPicker();
   $$("[data-lpart]", v).forEach((el) => el.oninput = () => {
     const l = F.loras[+el.dataset.lpart]; l.parts = l.parts || {}; l.parts[el.dataset.lname] = Number(el.value);
     el.nextElementSibling.textContent = Number(el.value).toFixed(2); saveForm();
@@ -835,11 +835,13 @@ async function submit(compare) {
 }
 
 // LoRA picker (catalog, filtered to what's installed)
-async function openLoraPicker() {
+async function openLoraPicker(target) {
+  const list = target && target.list ? target.list : F.loras;
+  const done = target && target.done ? target.done : () => { saveForm(); render(); };
   openSheet("Add a LoRA", `<div class="empty">Loading…</div>`, async (body) => {
     try {
       const data = await loadLoras(true);
-      const fam = FAMILY[F.mode];
+      const fam = target && target.family ? target.family : FAMILY[F.mode];
       const items = data.items.filter((l) => l.installed && l.enabled !== false);
       const draw = (q = "") => {
         const list = items.filter((l) => loraMatches(l, q));
@@ -864,9 +866,9 @@ async function openLoraPicker() {
         });
         $$("[data-key]", body).forEach((b) => b.onclick = () => {
           const l = items.find((x) => x.key === b.dataset.key);
-          if (F.loras.some((x) => x.key === l.key)) return toast("Already added");
-          F.loras.push({ key: l.key, file: l.untracked ? l.filename : undefined, nickname: l.nickname || l.key, strength: Number(l.recommended_strength || 1), families: l.families, active: l.active });
-          saveForm(); closeSheet(); render();
+          if (list.some((x) => x.key === l.key)) return toast("Already added");
+          list.push({ key: l.key, file: l.untracked ? l.filename : undefined, nickname: l.nickname || l.key, strength: Number(l.recommended_strength || 1), families: l.families, active: l.active });
+          closeSheet(); done();
           if ((l.trigger_words || []).length) toast(`Triggers: ${l.trigger_words.slice(0, 3).join(", ")}`);
         });
       };
@@ -1073,6 +1075,72 @@ async function runTidy(btn) {
   } catch (e) { fail(e); btn.disabled = false; btn.innerHTML = `${ICON.spark} Tidy with AI`; }
 }
 
+// ------------------------------------------------------------------ continue / loop a clip
+
+/* Continue a clip (a Library output or an uploaded video):
+   - From its last frame: Image mode, the last frame is the new start (fast, picture only).
+   - Carry on the motion: Reference mode. Its last few seconds go in as <Video 1> so movement,
+     camera, light and sound carry over, and its last frame (<Picture 1>) is where the new clip starts.
+     "Loop back to the start" adds its first frame (<Picture 2>) as where the new clip has to end,
+     so the original and the new clip play back to back as a seamless loop. */
+function continueSheet({ file, source, seconds }) {
+  let pref = {};
+  try { pref = JSON.parse(localStorage.getItem("mmh3.continue") || "{}"); } catch {}
+  const st = { how: pref.how || "motion", secs: pref.secs || 3, sound: pref.sound !== false, loop: false, busy: false };
+  const max = Math.max(0.5, Math.min(10, Number(seconds) || 10));
+  st.secs = Math.min(st.secs, max);
+  const draw = (body) => {
+    body.innerHTML = `
+      <div class="seg" style="margin-bottom:10px">${[["frame", "From its last frame"], ["motion", "Carry on the motion"]].map(([k, n]) => `<button data-how="${k}" class="${st.how === k ? "on" : ""}">${n}</button>`).join("")}</div>
+      ${st.how === "frame" ? `<p class="note" style="margin-top:0">Image mode: the clip's last frame becomes the start of the new one. Quick; the new clip only sees that one picture.</p>` : `
+        <p class="note" style="margin-top:0">Reference mode: the clip's last seconds go in as &lt;Video 1&gt;, so movement, camera, light and sound carry over, and the new clip starts on its last frame.</p>
+        <label class="field" for="cSecs" style="margin-top:12px">Use the last <span class="num" id="cSecsV">${st.secs} s</span> as context</label>
+        <input type="range" id="cSecs" min="0.5" max="${max}" step="0.5" value="${st.secs}">
+        <div class="row" style="margin-top:12px"><div class="grow">Keep its sound<div class="sub faint" style="font-size:12px">Voices and sound carry over as &lt;Audio 1&gt;</div></div><label class="switch"><input type="checkbox" id="cSound" ${st.sound ? "checked" : ""}><span></span></label></div>
+        <div class="row" style="margin-top:10px"><div class="grow">Loop back to the start<div class="sub faint" style="font-size:12px">The new clip ends on the first frame, so the two play back to back as a loop</div></div><label class="switch"><input type="checkbox" id="cLoop" ${st.loop ? "checked" : ""}><span></span></label></div>`}
+      <div class="sheet-foot"><button class="btn primary" id="cGo" ${st.busy ? "disabled" : ""}>${st.busy ? "Preparing…" : "Set up in Create"}</button></div>`;
+    $$("[data-how]", body).forEach((b) => b.onclick = () => { st.how = b.dataset.how; draw(body); });
+    const sl = $("#cSecs", body); if (sl) sl.oninput = () => { st.secs = Number(sl.value); $("#cSecsV", body).textContent = `${st.secs} s`; };
+    const so = $("#cSound", body); if (so) so.onchange = () => { st.sound = so.checked; };
+    const lo = $("#cLoop", body); if (lo) lo.onchange = () => { st.loop = lo.checked; };
+    $("#cGo", body).onclick = () => go(body);
+  };
+  const go = async (body) => {
+    st.busy = true; draw(body);
+    try { localStorage.setItem("mmh3.continue", JSON.stringify({ how: st.how, secs: st.secs, sound: st.sound })); } catch {}
+    try {
+      const rec = source === "output" ? await api(`/api/outputs/reuse?file=${encodeURIComponent(file)}`).catch(() => null) : null;
+      const base = rec && rec.mode ? rec : { mode: F.mode, aspect: F.aspect, megapixels: F.megapixels, duration: F.duration, checkpoint: F.checkpoint, loras: [] };
+      if (st.how === "frame") {
+        const start = source === "output"
+          ? (await api("/api/outputs/continue", { body: { file } })).start_image
+          : (await api("/api/clips/continuation", { body: { file, source, seconds: 0.5, sound: false } })).last_frame;
+        const sameFam = FAMILY[base.mode] === "fl2v";
+        applyRecord({ ...base, mode: "i2v", start_image: start, end_image: null, refs: [], subjects: [], seed: null,
+          prompt: "", idea: "", prompt_mode: "auto", recipe_id: sameFam ? base.recipe_id : null, overrides: sameFam ? base.overrides : {} });
+        F.auto = true; F.idea = ""; F.drafted = null; F.lockSeed = false;
+        toast("Last frame set as the start. Say what happens next.");
+      } else {
+        const r = await api("/api/clips/continuation", { body: { file, source, seconds: st.secs, sound: st.sound, loop: st.loop } });
+        const refs = [{ kind: "image", file: r.last_frame }];
+        if (r.first_frame) refs.push({ kind: "image", file: r.first_frame });
+        refs.push({ kind: "video", file: r.video, use_soundtrack: !!r.has_audio });
+        const sameFam = FAMILY[base.mode] === "ref2v";
+        applyRecord({ ...base, mode: "r2v", refs, subjects: [], start_image: null, end_image: null, seed: null, prompt: "",
+          prompt_mode: "auto", idea: "x", recipe_id: sameFam ? base.recipe_id : null, overrides: sameFam ? base.overrides : {} });
+        F.avState = false;  // the video reference switches R2V to its audio/video recipe, as when you add one yourself
+        F.auto = true; F.drafted = null; F.lockSeed = false;
+        F.idea = `Continue <Video 1> seamlessly: the new clip starts exactly on <Picture 1> (its last frame) and keeps its motion, camera, light${r.has_audio ? ", sound" : ""} and style.`
+          + (r.first_frame ? " It ends exactly on <Picture 2> (the first frame of <Video 1>), so the new clip loops straight back into it." : "")
+          + "\n\nWhat happens next: ";
+        toast(r.first_frame ? "Loop set up in Reference mode. Say what happens in between." : "Set up in Reference mode. Say what happens next.");
+      }
+      saveForm(); closeSheet(); location.hash = "#create"; if (S.route === "create") render();
+    } catch (e) { fail(e); st.busy = false; draw(body); }
+  };
+  openSheet("Continue this clip", "", draw);
+}
+
 // kits
 async function openKitPicker() {
   await loadAssets(true);
@@ -1117,7 +1185,7 @@ function jobTitle(j) {
   const line = src.split("\n").map((l) => l.replace(/^\s*[a-z_]+:\s*/i, "").replace(/\[Shot \d+\]\s*/gi, "").replace(/^For the target video,[^.]*\.\s*/i, "").trim()).find(Boolean);
   return line || MODES[j.mode] || "Clip";
 }
-function jobLabel(j) { return `${MODES[j.mode]} · ${esc(j.label || j.recipe_id)} · ${j.duration}s${j.group ? " · group" : ""}`; }
+function jobLabel(j) { return `${MODES[j.mode]} · ${esc(j.label || j.recipe_id)} · ${j.duration}s${j.group ? " · group" : ""}${j.batch ? ` · ${esc(j.batch.name)}` : ""}`; }
 
 VIEWS.queue = function () {
   const L = S.live;
@@ -1401,7 +1469,7 @@ function openOutput(start, list) {
     </dl>
     ${m.recipe ? `<details class="more cfg-box"><summary>${ICON.chev} Settings used</summary>${settingsRows({
       recipe: { ...m.recipe, label: m.label || m.recipe.label }, family: m.recipe.family || FAMILY[m.mode], checkpoint: m.checkpoint,
-      tuned: Object.keys(m.overrides || {}), size: m.width ? [m.width, m.height] : null, frames: m.frames })}</details>` : ""}
+      tuned: Object.keys(m.overrides || {}), size: m.width ? [m.width, m.height] : null, frames: m.frames })}${m.batch ? `<p class="note faint">From batch ${esc(m.batch.name || m.batch.id)}</p>` : ""}</details>` : ""}
     ${(m.idea || m.prompt_idea) ? `<h3>Idea</h3><div class="prompt-text">${esc(m.idea || m.prompt_idea)}</div>` : ""}
     <div class="row" style="margin-top:12px"><h3 class="grow">Prompt</h3>${prompt ? `<button class="btn small ghost" data-a="copy">Copy</button>` : ""}</div>
     <div class="prompt-text">${esc(prompt || "No record for this file.")}</div>
@@ -1419,7 +1487,7 @@ function openOutput(start, list) {
         }
         if (a === "copy") { await copyText(prompt); toast("Prompt copied"); }
         if (a === "reuse") { const rec = await api(`/api/outputs/reuse?file=${encodeURIComponent(i.file)}`); applyRecord(rec); closeSheet(); location.hash = "#create"; toast("Loaded into Create"); }
-        if (a === "continue") { const r = await api("/api/outputs/continue", { body: { file: i.file } }); const rec = await api(`/api/outputs/reuse?file=${encodeURIComponent(i.file)}`); applyRecord({ ...rec, mode: "i2v", start_image: r.start_image, end_image: null, seed: null }); F.lockSeed = false; F.drafted = null; F.prompt = ""; F.auto = true; F.idea = ""; saveForm(); closeSheet(); location.hash = "#create"; toast("Last frame set as the start. Describe what happens next."); }
+        if (a === "continue") { continueSheet({ file: i.file, source: "output", seconds: (i.meta && i.meta.frames ? i.meta.frames / 24 : null) }); return; }
         if (a === "ref") { const r = await api("/api/outputs/to-input", { body: { file: i.file } }); F.mode = "r2v"; await addReference({ kind: "video", file: r.file, has_audio: true }); saveForm(); closeSheet(); location.hash = "#create"; toast("Added as a reference"); }
         if (a === "group") groupPicker(i, () => openOutput(i, list));
         if (a === "del") {
@@ -1567,10 +1635,12 @@ function assetSheet(a) {
     <div class="sheet-foot">
       <button class="btn danger" id="aDel">${ICON.trash}</button>
       ${a.kind === "image" ? `<button class="btn" id="aStart">Start frame</button>` : ""}
+      ${a.kind === "video" ? `<button class="btn" id="aCont" title="Carry this clip on, or loop it, in Create">${ICON.next} Continue</button>` : ""}
       <button class="btn primary" id="aRef">Add as reference</button>
     </div>`, (body) => {
     $("#nickSave", body).onclick = () => api("/api/assets", { method: "PATCH", body: { file: a.file, nickname: $("#nick", body).value } }).then(() => { toast("Saved"); S.assets = null; closeSheet(); render(); }).catch(fail);
     $("#aDel", body).onclick = async () => { if (!confirm("Delete this file?")) return; try { await api(`/api/assets?file=${encodeURIComponent(a.file)}`, { method: "DELETE" }); closeSheet(); render(); } catch (e) { fail(e); } };
+    const ac = $("#aCont", body); if (ac) ac.onclick = () => continueSheet({ file: a.file, source: "input", seconds: a.duration });
     const st = $("#aStart", body); if (st) st.onclick = () => { F.mode = "i2v"; F.start_image = a.file; saveForm(); closeSheet(); location.hash = "#create"; };
     $("#aRef", body).onclick = async () => { F.mode = "r2v"; await addReference(a); closeSheet(); location.hash = "#create"; };
   });
@@ -1583,12 +1653,14 @@ VIEWS.more = function () {
   if (sub === "loras") return viewLoras();
   if (sub === "system") return viewSystem();
   if (sub === "recipes") return viewRecipes();
+  if (sub === "batches") return location.hash.split("/")[2] ? viewBatch(decodeURIComponent(location.hash.split("/")[2])) : viewBatches();
   const L = S.live;
   const mem = L ? L.memory : null;
   $("#view").innerHTML = `<div class="page">
     <div class="page-head"><h1>More</h1></div>
     <div class="list">
       <a href="#more/loras">${ICON.cube}<div class="grow"><h3>LoRAs &amp; models</h3><div class="sub">Your catalog, CivitAI search, bookmarks and collections</div></div>${ICON.chev}</a>
+      <a href="#more/batches">${ICON.folder}<div class="grow"><h3>Batches</h3><div class="sub">Prompts planned on your computer: import, pick model and LoRAs, queue them all</div></div>${ICON.chev}</a>
       <a href="#more/recipes">${ICON.spark}<div class="grow"><h3>Recipes</h3><div class="sub">Speed presets: make your own, pick what Create shows and what Compare runs</div></div>${ICON.chev}</a>
       <a href="#more/system">${ICON.cpu}<div class="grow"><h3>System</h3><div class="sub">${mem ? `RAM ${mem.used_gb} of ${mem.limit_gb} GB` : "Memory, downloads, services"}</div></div>${ICON.chev}</a>
       <button class="item" id="spBtn">${ICON.text}<div class="grow"><h3>Auto prompt instructions</h3><div class="sub">The system prompts behind Auto and Tweak</div></div>${ICON.chev}</button>
@@ -1634,7 +1706,6 @@ async function viewLoras() {
   $("#sync").onclick = () => api("/api/loras/sync", { body: {} }).then(() => { toast("Checking for missing files…"); watchLoraDownloads(true); }).catch(fail);
   $("#browse").onclick = () => civitaiBrowser();
   $("#byLink").onclick = () => addByLinkSheet();
-  const eros = $("[data-eros]"); if (eros) eros.onclick = () => api("/api/system/settings", { method: "PUT", body: { eros_enabled: true } }).then(() => toast("Downloading Eros…")).catch(fail);
   bindCkRows();
   watchLoraDownloads();
 }
@@ -1664,7 +1735,7 @@ function ckRow(c) {
       action = `<button class="btn small primary" data-ckget="${esc(c.id)}">${d.done ? "Resume" : `${ICON.down} Download`}</button>`;
     }
   }
-  const right = c.builtin ? (Object.values(c.available).some((x) => !x) && c.id === "eros" ? `<button class="btn small" data-eros>Download</button>` : "")
+  const right = c.builtin ? ""
     : `${action}<button class="icon-btn" data-rmck="${esc(c.id)}" aria-label="Remove">${ICON.trash}</button>`;
   return `<div><div class="grow"><h3>${esc(c.label)}</h3><div class="sub">${sub}</div>${bar}</div>${right}</div>`;
 }
@@ -1873,8 +1944,11 @@ function addByLinkSheet() {
 }
 
 // CivitAI browser
+/* The browser keeps its search, toggles, results and scroll position for the whole visit, so
+   opening a version (to install it or just to look) comes back to exactly where you were. */
+const civScroll = () => $("#sheetBody").scrollTop;
 function civitaiBrowser() {
-  const st = { source: "search", kind: "lora", q: "", h3: true, items: [], next: null, collection: null, collections: null, loading: false, error: "" };
+  const st = S.civ || (S.civ = { source: "search", kind: "lora", q: "", h3: true, items: [], next: null, collection: null, collections: null, loading: false, error: "", scroll: 0 });
   const load = async (body, more = false) => {
     st.loading = true; st.error = ""; if (!more) st.items = []; draw(body);
     try {
@@ -1910,10 +1984,16 @@ function civitaiBrowser() {
     $$("[data-ver]", body).forEach((b) => b.onclick = () => {
       const [mid, vid] = b.dataset.ver.split(":");
       const m = st.items.find((x) => String(x.id) === mid); const ver = m.versions.find((x) => String(x.id) === vid);
-      installSheet(m, ver, () => { ver.installed = true; });
+      st.scroll = civScroll();
+      installSheet(m, ver, () => { ver.installed = true; }, civitaiBrowser);  // closing it comes back here
     });
   };
-  openSheet("CivitAI", "", (body) => load(body), () => { if (location.hash.startsWith("#more/loras")) viewLoras(); });
+  const fresh = !st.items.length && !(st.source === "collections" && st.collections);
+  openSheet("CivitAI", "", (body) => {
+    if (fresh || st.loading) { st.loading = false; load(body); return; }
+    draw(body);
+    requestAnimationFrame(() => { $("#sheetBody").scrollTop = st.scroll || 0; });
+  }, () => { st.scroll = 0; if (location.hash.startsWith("#more/loras")) viewLoras(); });
 }
 function civItem(m) {
   return `<div class="civ-item">${m.image ? `<img src="${esc(m.image)}" alt="" loading="lazy">` : `<span class="ph"></span>`}
@@ -1928,7 +2008,7 @@ function civFiles(v) {
   if (!ok && v.files.length) return "GGUF only";
   return `${ok} file${ok === 1 ? "" : "s"}`;
 }
-function installSheet(m, v, onDone) {
+function installSheet(m, v, onDone, back) {
   const isCk = m.type === "Checkpoint";
   const firstOk = v.files.findIndex((f) => !f.unsupported);
   openSheet(`${isCk ? "Base model" : "LoRA"}: ${m.name}`, `
@@ -1942,7 +2022,8 @@ function installSheet(m, v, onDone) {
       <span class="fam ${f.family}">${f.family === "ref2v" ? "R2V" : f.family === "fl2v" ? "T2V/I2V" : "All modes"}</span>${f.role === "helper" ? `<span class="fam helper">helper</span>` : ""}</div>`).join("")}
     <p class="note">${isCk ? "Installs into the base-model picker." : "Modes were guessed from file names; you can change them later. Unticked files look like alternate copies of the same LoRA. Only one main file is ever loaded per mode."}</p>
     ${(v.trained_words || []).length ? `<p class="note">Triggers: ${esc(v.trained_words.slice(0, 8).join(", "))}</p>` : ""}
-    <div class="sheet-foot"><button class="btn primary" id="inst" ${civOk(v) ? "" : "disabled"}>${v.installed ? "Update install" : "Install"}</button></div>`, (body) => {
+    <div class="sheet-foot">${back ? `<button class="btn" id="instBack">Back to results</button>` : ""}<button class="btn primary" id="inst" ${civOk(v) ? "" : "disabled"}>${v.installed ? "Update install" : "Install"}</button></div>`, (body) => {
+    const bk = $("#instBack", body); if (bk) bk.onclick = () => closeSheet();
     $("#inst", body).onclick = async () => {
       const picked = $$("[data-pick]", body).filter((x) => x.checked).map((x) => v.files[+x.dataset.pick].id);
       if (!picked.length) return toast("Pick at least one file", true);
@@ -1953,7 +2034,148 @@ function installSheet(m, v, onDone) {
         S.boot = await api("/api/boot");
       } catch (e) { fail(e); }
     };
+  }, back || null);
+}
+
+// ------------------------------------------------------------------ MORE → BATCHES
+
+async function importBatches(files) {
+  if (!files.length) return;
+  const fd = new FormData(); files.forEach((f) => fd.append("file", f, f.name));
+  toast(files.length > 1 ? `Importing ${files.length} batches…` : "Importing…");
+  const r = await api("/api/batches/import", { body: fd });
+  reportImport(r);
+  return r;
+}
+function reportImport(r) {
+  const ok = (r.imported || []).map((b) => `${b.name}${b.updated ? " (updated)" : ""}`);
+  const bad = (r.errors || []).map((e) => `${e.file}: ${e.error}`);
+  if (bad.length) toast(bad.join(" · "), true); else if (ok.length) toast(ok.length > 1 ? `Imported ${ok.length} batches` : `Imported ${ok[0]}`);
+}
+
+async function viewBatches() {
+  const v = $("#view");
+  let d; try { d = await api("/api/batches"); } catch (e) { fail(e); return; }
+  if (location.hash !== "#more/batches") return;
+  v.innerHTML = `<div class="page">
+    <div class="page-head"><a class="icon-btn" href="#more" aria-label="Back" style="transform:scaleX(-1)">${ICON.chev}</a><h1>Batches</h1><span class="spacer"></span>
+      <button class="btn small primary" id="bImport">${ICON.up} Import</button></div>
+    ${d.inbox.length ? `<div class="section-title" style="margin-top:0"><h2>Inbox</h2><span class="faint" style="font-size:12px">/workspace/mmh3/batches/inbox</span></div>
+      <div class="list">${d.inbox.map((f) => `<div><div class="grow" style="overflow-wrap:anywhere">${esc(f.name)}<div class="sub">${bytes(f.bytes)} · ${ago(f.mtime)}</div></div><button class="btn small" data-inbox="${esc(f.name)}">Import</button></div>`).join("")}</div>` : ""}
+    ${d.items.length ? `<div class="list" style="margin-top:${d.inbox.length ? 14 : 0}px">${d.items.map((b) => `<a href="#more/batches/${encodeURIComponent(b.id)}"><div class="grow"><h3>${esc(b.name)}${b.updated ? ` <span class="status">updated</span>` : ""}</h3>
+        <div class="sub">${b.enabled} of ${b.prompts} prompt${b.prompts === 1 ? "" : "s"} · ${Math.round(b.seconds)} s of video${b.last_run ? ` · last queued ${ago(Date.parse(b.last_run.at) / 1000)}` : ""}</div></div>${ICON.chev}</a>`).join("")}</div>`
+      : `<div class="empty"><h2>No batches yet</h2><p>Plan prompts on your computer with <b>scripts/batch_planner.py</b>, export a .mmh3batch.zip, then Import it here (or drop it into /workspace/mmh3/batches/inbox).</p></div>`}
+  </div>`;
+  $("#bImport").onclick = async () => { try { if (await importBatches(await pickFiles(".zip,application/zip", true))) viewBatches(); } catch (e) { fail(e); } };
+  $$("[data-inbox]").forEach((b) => b.onclick = async () => {
+    b.disabled = true;
+    try { reportImport(await api("/api/batches/import-inbox", { body: { name: b.dataset.inbox } })); viewBatches(); } catch (e) { fail(e); b.disabled = false; }
   });
+}
+
+const BATCH = { id: null, d: null, opts: null, sel: null, open: new Set(), check: null };
+async function viewBatch(id) {
+  const v = $("#view");
+  if (BATCH.id !== id) { BATCH.id = id; BATCH.d = null; BATCH.open = new Set(); }
+  try {
+    const d = await api(`/api/batches/${encodeURIComponent(id)}`);
+    BATCH.d = d;
+    BATCH.opts = { checkpoint: d.defaults.checkpoint, megapixels: d.defaults.megapixels, loras: (d.defaults.loras || []).map((l) => ({ ...l })),
+      aspect: d.defaults.aspect || null, recipe: { ...(d.defaults.recipe || {}) }, group: !!d.defaults.group };
+    BATCH.check = d.items;
+    BATCH.sel = new Set(d.batch.items.filter((it, i) => it.enabled !== false && d.items[i].can_queue).map((it) => it.id));
+  } catch (e) { fail(e); location.hash = "#more/batches"; return; }
+  if (!location.hash.startsWith("#more/batches/")) return;
+  drawBatch();
+}
+const refreshBatchCheck = debounce(async () => {
+  try {
+    const r = await api(`/api/batches/${encodeURIComponent(BATCH.id)}/check`, { body: BATCH.opts });
+    BATCH.check = r.items; BATCH.d.notes = r.notes;
+    BATCH.check.forEach((c) => { if (!c.can_queue) BATCH.sel.delete(c.id); });
+    if (location.hash.startsWith("#more/batches/")) drawBatch();
+  } catch (e) { fail(e); }
+}, 300);
+function batchOpt(key, value) { BATCH.opts[key] = value; refreshBatchCheck(); drawBatch(); }
+
+function drawBatch() {
+  const { d, opts } = BATCH; const b = d.batch; const v = $("#view");
+  const items = b.items; const chk = Object.fromEntries(BATCH.check.map((c) => [c.id, c]));
+  const fams = [...new Set(items.map((it) => FAMILY[it.mode]).filter(Boolean))];
+  const chosen = items.filter((it) => BATCH.sel.has(it.id));
+  const clips = chosen.reduce((n, it) => n + (it.compare ? (S.boot.recipes[FAMILY[it.mode]] || { compare: [] }).compare.length : (it.count || 1)), 0);
+  const secs = chosen.reduce((n, it) => n + (frames(it.duration) / 24) * (it.compare ? (S.boot.recipes[FAMILY[it.mode]] || { compare: [] }).compare.length : (it.count || 1)), 0);
+  const last = (d.state.runs || []).slice(-1)[0];
+  const lastJobs = last ? Object.values(last.jobs || {}).reduce((n, j) => n + j.length, 0) : 0;
+  const ckOk = (c) => fams.every((f) => c.files && c.files[f]);
+  const [w, h] = resolution(opts.aspect || "9:16", opts.megapixels);
+  v.innerHTML = `<div class="page">
+    <div class="page-head"><a class="icon-btn" href="#more/batches" aria-label="Back" style="transform:scaleX(-1)">${ICON.chev}</a><h1 style="overflow-wrap:anywhere">${esc(b.name)}</h1><span class="spacer"></span>
+      <button class="icon-btn" id="bDel" aria-label="Delete batch" title="Delete this batch (its files stay in References)">${ICON.trash}</button></div>
+    ${b.notes ? `<p class="note" style="margin-top:0">${esc(b.notes)}</p>` : ""}
+    ${last ? `<p class="note faint" style="margin-top:0">Last queued ${new Date(Date.parse(last.at)).toLocaleString([], { hour: "2-digit", minute: "2-digit", month: "short", day: "numeric" })} · ${lastJobs} job${lastJobs === 1 ? "" : "s"}</p>` : ""}
+    <div class="list batch-items">${items.map((it, i) => {
+      const c = chk[it.id] || {}; const on = BATCH.sel.has(it.id); const text = it.prompt_mode === "auto" ? it.idea : it.prompt;
+      const row = d.items[i] || {};
+      return `<div class="bitem${c.can_queue ? "" : " off"}">
+        <label class="switch"><input type="checkbox" data-bsel="${esc(it.id)}" ${on ? "checked" : ""} ${c.can_queue ? "" : "disabled"}><span></span></label>
+        <div class="bthumb">${row.thumb ? `<img src="${thumbIn(row.thumb)}" alt="" loading="lazy">` : esc(MODES[it.mode] ? MODES[it.mode][0] : "?")}</div>
+        <div class="grow" style="min-width:0">
+          <div class="btitle">${esc(it.title || `Prompt ${i + 1}`)}</div>
+          <div class="bchips"><span class="fam">${esc(MODES[it.mode] || it.mode)}</span><span class="fam">${(frames(it.duration) / 24).toFixed(2)} s</span><span class="fam">${esc(opts.aspect || it.aspect)}</span><span class="fam">${esc(c.recipe_label || "")}</span>${it.prompt_mode === "auto" ? `<span class="fam helper">Auto</span>` : ""}${(it.count || 1) > 1 && !it.compare ? `<span class="fam">×${it.count}</span>` : ""}</div>
+          <button class="btext${BATCH.open.has(it.id) ? " open" : ""}" data-bopen="${esc(it.id)}">${esc(text || "")}</button>
+          ${(c.reasons || []).length ? `<div class="job-sub err">${esc(c.reasons.join(" · "))}</div>` : ""}
+          ${(c.warnings || []).length ? `<div class="faint" style="font-size:12px">${esc(c.warnings.join(" · "))}</div>` : ""}
+        </div></div>`;
+    }).join("")}</div>
+
+    <section class="block" style="margin-top:14px">
+      <div class="block-head"><h3>On this pod</h3><span class="hint num">${w}×${h}${opts.aspect ? "" : " at 9:16"}</span></div>
+      <label class="field" for="bCk">Base model</label>
+      <select id="bCk">${S.boot.checkpoints.map((c) => `<option value="${esc(c.id)}" ${c.id === opts.checkpoint ? "selected" : ""}>${esc(c.label)}${ckOk(c) ? "" : ` (no ${fams.filter((f) => !(c.files && c.files[f])).map((f) => (f === "ref2v" ? "R2V" : "T2V/I2V")).join("/")} model)`}</option>`).join("")}</select>
+      <div style="margin-top:12px"><label class="field" for="bMp">Quality <span class="num">${Number(opts.megapixels).toFixed(2)} MP</span> <span class="faint">${qualityName(opts.megapixels)}</span></label>
+        <input type="range" id="bMp" min="${S.boot.limits.megapixels[0]}" max="${S.boot.limits.megapixels[1]}" step="0.05" value="${opts.megapixels}"></div>
+      <div class="row" style="margin-top:12px"><label class="field grow" style="margin:0">LoRAs</label><button class="btn small" id="bAddLora">${ICON.plus} Add</button></div>
+      <div>${opts.loras.map((l, i) => `<div class="lora-chip"><div class="grow" style="min-width:0"><div class="name">${esc(l.nickname || l.key)}</div></div>
+        <input type="range" min="0" max="2" step="0.05" value="${l.strength}" data-bls="${i}" aria-label="Strength"><span class="val num">${Number(l.strength).toFixed(2)}</span>
+        <button class="icon-btn" data-blr="${i}" aria-label="Remove">${ICON.x}</button></div>`).join("") || `<p class="note" style="margin-top:4px">None.</p>`}</div>
+      <div class="grid2" style="margin-top:12px">
+        <div><label class="field" for="bAspect">Aspect</label><select id="bAspect"><option value="">Each prompt's own</option>${S.boot.aspects.map((a) => `<option ${opts.aspect === a ? "selected" : ""}>${a}</option>`).join("")}</select></div>
+        ${fams.map((f) => `<div><label class="field">Recipe · ${f === "ref2v" ? "R2V" : "T2V/I2V"}</label><select data-brec="${f}"><option value="">Each prompt's own</option>${S.boot.recipes[f].recipes.map((r) => `<option value="${esc(r.id)}" ${opts.recipe[f] === r.id ? "selected" : ""}>${esc(r.label)}</option>`).join("")}</select></div>`).join("")}
+      </div>
+      ${fams.length > 1 ? `<div class="row" style="margin-top:12px"><div class="grow">Group by mode<div class="sub faint" style="font-size:12px">Fewer model switches. Off keeps the batch's order.</div></div><label class="switch"><input type="checkbox" id="bGroup" ${opts.group ? "checked" : ""}><span></span></label></div>` : ""}
+      ${(d.notes || []).length ? `<p class="note warn">${esc(d.notes.join(" · "))}</p>` : ""}
+      <p class="note">Length is set by the batch.</p>
+    </section>
+  </div>
+  <div class="actionbar"><div class="actionbar-inner">
+    <span class="grow faint" style="font-size:13px">${chosen.length} prompt${chosen.length === 1 ? "" : "s"} → ${clips} clip${clips === 1 ? "" : "s"}, ${Math.round(secs)} s</span>
+    <button class="btn primary" id="bQueue" ${chosen.length ? "" : "disabled"}>${last ? "Queue again" : `Queue ${clips}`}</button>
+  </div></div>`;
+  $$("[data-bsel]", v).forEach((el) => el.onchange = () => { if (el.checked) BATCH.sel.add(el.dataset.bsel); else BATCH.sel.delete(el.dataset.bsel); drawBatch(); });
+  $$("[data-bopen]", v).forEach((el) => el.onclick = () => { const k = el.dataset.bopen; if (BATCH.open.has(k)) BATCH.open.delete(k); else BATCH.open.add(k); el.classList.toggle("open"); });
+  $("#bCk").onchange = (e) => batchOpt("checkpoint", e.target.value);
+  const mp = $("#bMp"); mp.oninput = () => { opts.megapixels = Number(mp.value); mp.previousElementSibling.innerHTML = `Quality <span class="num">${opts.megapixels.toFixed(2)} MP</span> <span class="faint">${qualityName(opts.megapixels)}</span>`; };
+  mp.onchange = () => batchOpt("megapixels", Number(mp.value));
+  $("#bAddLora").onclick = () => openLoraPicker({ list: opts.loras, family: fams[0], done: () => { refreshBatchCheck(); drawBatch(); } });
+  $$("[data-bls]", v).forEach((el) => el.oninput = () => { opts.loras[+el.dataset.bls].strength = Number(el.value); el.nextElementSibling.textContent = Number(el.value).toFixed(2); });
+  $$("[data-blr]", v).forEach((el) => el.onclick = () => { opts.loras.splice(+el.dataset.blr, 1); refreshBatchCheck(); drawBatch(); });
+  $("#bAspect").onchange = (e) => batchOpt("aspect", e.target.value || null);
+  $$("[data-brec]", v).forEach((el) => el.onchange = () => { opts.recipe[el.dataset.brec] = el.value || null; refreshBatchCheck(); drawBatch(); });
+  const g = $("#bGroup"); if (g) g.onchange = () => batchOpt("group", g.checked);
+  $("#bDel").onclick = async () => {
+    if (!confirm(`Delete "${b.name}"? Its pictures, clips and audio stay in References.`)) return;
+    try { await api(`/api/batches/${encodeURIComponent(b.id)}`, { method: "DELETE" }); location.hash = "#more/batches"; } catch (e) { fail(e); }
+  };
+  $("#bQueue").onclick = async (e) => {
+    e.target.disabled = true;
+    try {
+      const r = await api(`/api/batches/${encodeURIComponent(b.id)}/queue`, { body: { ...opts, items: items.filter((it) => BATCH.sel.has(it.id)).map((it) => it.id) } });
+      const skipped = Object.entries(r.skipped || {}).filter(([, why]) => why !== "disabled" && why !== "not selected");
+      toast(`Queued ${r.jobs} clip${r.jobs === 1 ? "" : "s"}${skipped.length ? ` · ${skipped.length} skipped: ${skipped[0][1]}` : ""}`, !!skipped.length && !r.jobs);
+      pollSoon(); location.hash = "#queue";
+    } catch (err) { fail(err); e.target.disabled = false; }
+  };
 }
 
 // ------------------------------------------------------------------ MORE → RECIPES

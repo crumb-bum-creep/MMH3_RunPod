@@ -1,6 +1,6 @@
 """Model provisioning: download what the manifest says is missing, with progress.
 
-Run as its own process (`python -m studio.provision [--group eros]`) so a slow
+Run as its own process (`python -m studio.provision [--group lokken]`) so a slow
 download can never stall the UI or ComfyUI. Progress is written to
 /workspace/mmh3/state/provision.json, which the UI polls. A lock file makes
 concurrent runs a no-op, so it is always safe to start another.
@@ -218,8 +218,8 @@ def run(groups: list[str]) -> int:
         prog.set(mid, state="queued", done=0, total=None, error=None)
     if not todo:
         log.info("all %s models present", "+".join(groups))
-    # Small files first so previews/VAEs are usable while the big ones stream.
-    todo.sort(key=lambda t: float(t[1].get("min_mb", 0)))
+    # Priority first (PRISM), then small files so previews/VAEs are usable while the big ones stream.
+    todo.sort(key=lambda t: (-float(t[1].get("priority", 0)), float(t[1].get("min_mb", 0))))
     with ThreadPoolExecutor(max_workers=int(cfg.get("workers", 3))) as pool:
         for mid, entry in todo:
             pool.submit(_download, mid, entry, prog, int(cfg.get("retries", 4)))
@@ -240,12 +240,9 @@ def run(groups: list[str]) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--group", action="append", default=None,
-                        help="manifest group(s) to fetch; default core (+eros / lokken when enabled)")
+                        help="manifest group(s) to fetch; default core (+lokken when enabled)")
     args = parser.parse_args()
     groups = args.group or ["core"]
-    if args.group is None and (os.environ.get("MMH3_DOWNLOAD_EROS", "").lower() in ("1", "true", "yes")
-                               or util.settings().get("eros_enabled")):
-        groups.append("eros")
     if args.group is None and util.settings().get("lokken_enabled"):
         groups.append("lokken")  # the two-pass workflows' models, once you asked for them
     raise SystemExit(run(groups))

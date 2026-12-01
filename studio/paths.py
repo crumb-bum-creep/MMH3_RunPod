@@ -31,6 +31,9 @@ DATA = STATE_ROOT / "data"              # app-managed json
 STATE = STATE_ROOT / "state"            # live status written by the supervisor
 LOGS = STATE_ROOT / "logs"
 THUMBS = DATA / "thumbs"
+BATCHES = DATA / "batches"                       # imported batches (batch.json + state.json each)
+BATCH_INBOX = STATE_ROOT / "batches" / "inbox"   # drop .mmh3batch.zip files here (Jupyter, runpodctl, scp)
+BATCH_IMPORTED = STATE_ROOT / "batches" / "imported"
 
 # Container-local runtime state (NOT on the volume): things that must start fresh
 # with every container, even when an old copy of the volume is being copied in.
@@ -44,6 +47,7 @@ KIT_SUBDIR = "mmh3/kits"
 
 def ensure_dirs() -> None:
     for d in (MODELS, INPUT, OUTPUT, COMFY_USER, COMFY_TEMP, CONFIG, DATA, STATE, LOGS, THUMBS, RUNTIME,
+              BATCHES, BATCH_INBOX, BATCH_IMPORTED,
               INPUT / UPLOAD_SUBDIR, INPUT / KIT_SUBDIR):
         d.mkdir(parents=True, exist_ok=True)
     for sub in ("diffusion_models", "text_encoders", "vae", "vae_approx", "loras"):

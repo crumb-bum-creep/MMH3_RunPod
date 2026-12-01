@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.7.0
+
+- **Batches.** Plan prompts on your computer with `scripts/batch_planner.py` (the Batch Planner, now in
+  the repo; `scripts/prompt_lab_sync.py` keeps its embedded prompts, recipes and turbo LoRAs in step) and
+  export a `.mmh3batch.zip`. **More → Batches** imports it (upload, or drop it into
+  `/workspace/mmh3/batches/inbox/`), shows every prompt with its mode, length, aspect, recipe and first
+  frame, and queues the ticked ones in order through the same path as Create. You pick base model,
+  megapixels and LoRAs (prefilled from Create, then from the batch's last run), and optionally one aspect
+  or one recipe per mode; length always stays the batch's. Auto prompts are drafted by the pod as usual.
+  Custom recipes travel with their jobs (Retry and Reuse keep them). A LoRA with no file for a mode is
+  skipped for that mode with a note. Each clip's record names its batch, and Queue rows show it. A zip
+  with unsafe paths, a wrong format or version, missing or damaged files, or over 4 GB is refused whole;
+  a prompt that can't queue is shown unticked with the reason. Re-importing updates the batch in place.
+- **Continue, with motion, and loops.** Continue (Library, or an uploaded clip in References) offers
+  *From its last frame* (Image mode, as before) or *Carry on the motion*: Reference mode with the clip's
+  last N seconds as `<Video 1>` (sound optional) and its last frame as `<Picture 1>`. *Loop back to the
+  start* adds its first frame as the end anchor, so the new clip leads straight back into the original.
+- **PRISM is the first model a new pod downloads**: Singularity v2 x 10Eros Max PRISM (R2V, INT8), from
+  Hugging Face, the same file as its CivitAI page. It's in the base-model picker for Reference mode.
+- **Eros beta5 is no longer offered** (no Download button, no `MMH3_DOWNLOAD_EROS`). A volume that already
+  has it still lists it.
+- **The image-editing workflows and their image VAE are dropped.** Copies already installed in ComfyUI
+  stay; Studio stops managing them.
+- **The CivitAI browser stays open.** Opening a version (to install it, or just to look) and coming back
+  returns to the same results, search and toggles, and so does reopening the browser.
+- Fixed: CI's workflow check counted rgthree's editor-only nodes as missing, which blocked the 2.6.x image
+  builds. They're now treated like ComfyUI's own notes and reroutes.
+
 ## 2.6.2
 
 - **Removing a base model while it downloads stops the download.** It used to carry on in the background,

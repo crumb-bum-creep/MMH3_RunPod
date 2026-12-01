@@ -77,7 +77,7 @@ def main() -> None:
 
     models = yaml.safe_load((ROOT / "config/models.yaml").read_text())["models"]
     for mid, e in models.items():
-        if mid in a.missing or e.get("group") == "eros":
+        if mid in a.missing or e.get("group", "core") != "core":
             continue
         sparse(ws / "ComfyUI/models" / e["file"], e.get("min_mb", 1) + 1)
     loras = ws / "ComfyUI/models/loras"

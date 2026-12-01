@@ -275,6 +275,14 @@ def normalize_record(meta: dict[str, Any]) -> dict[str, Any]:
                                           "checkpoint", "recipe_id", "overrides", "subjects")}
         out["loras"] = meta.get("lora_picks") or [{"key": l.get("file"), "file": l.get("file"),
                                                   "strength": l.get("strength", 1.0)} for l in meta.get("loras") or []]
+        if out.get("recipe_id") == "inline" and isinstance(meta.get("recipe"), dict):
+            # A batch's custom recipe: Create has no inline recipes, so reuse it as the family default
+            # tuned to the same values (its turbo LoRA choice is the one thing that can't carry over).
+            from . import recipes
+            r = meta["recipe"]
+            out["recipe_id"] = None
+            out["overrides"] = {k: (r[k] if k in r else "off") for k in recipes.TUNABLE
+                                if k in r or k in ("shift", "extend")}
         return out
     aspect = str(meta.get("aspect_ratio") or "9:16").split(" ")[0]
     ck = str(meta.get("base_checkpoint") or "stock")
@@ -364,6 +372,18 @@ def save_upload(filename: str, data_iter_path: Path, subdir: str = paths.UPLOAD_
             "nickname": "", **{k: info.get(k) for k in ("has_audio", "duration")}}
 
 
+def remember_probe(rel: str) -> dict[str, Any]:
+    """Probe a video/audio input once and keep has_audio / duration (what save_upload does)."""
+    p = safe_rel(paths.INPUT, rel)
+    info = media.probe(p) if media.kind(p) in ("video", "audio") else {}
+    if info:
+        with _lock:
+            meta = _asset_meta()
+            meta.setdefault(rel, {}).update({k: info[k] for k in ("has_audio", "duration") if k in info})
+            util.write_json(ASSETS_FILE, meta)
+    return info
+
+
 def set_nickname(rel: str, nickname: str) -> None:
     safe_rel(paths.INPUT, rel)
     with _lock:
@@ -425,6 +445,47 @@ def continue_frame(output_rel: str) -> str:
     if not dst.exists() and not media.last_frame(src, dst):
         raise LibraryError("could not extract the last frame")
     return dst.relative_to(paths.INPUT).as_posix()
+
+
+def continuation(rel: str, source: str = "output", seconds: float = 2.0, sound: bool = True,
+                 loop: bool = False) -> dict[str, Any]:
+    """Reference-mode material to carry a clip on (or loop it), from a Library output or an input video:
+    its last `seconds` as a video reference, its last frame (where the new clip starts) and, for a loop,
+    its first frame (where the new clip has to land so the two play back to back seamlessly).
+    Files land in input/mmh3/continue/, named after the clip and the cut."""
+    root = paths.OUTPUT if source == "output" else paths.INPUT
+    src = safe_rel(root, rel)
+    if media.kind(src) != "video" or not src.is_file():
+        raise LibraryError("pick a video clip")
+    info = media.probe(src)
+    total = float(info.get("duration") or 0)
+    if total <= 0:
+        raise LibraryError("couldn't read the clip's length")
+    seconds = round(min(max(0.5, float(seconds)), total, 15.0), 2)
+    keep = bool(sound and info.get("has_audio"))
+    out = paths.INPUT / paths.UPLOAD_SUBDIR / "continue"
+    stem = Path(rel).stem
+    seg = out / f"{stem}_last{seconds:g}s{'' if keep else '_mute'}.mp4"
+    if not seg.exists() and not media.cut(src, seg, total - seconds, seconds, keep_audio=keep):
+        raise LibraryError("couldn't cut the clip")
+    last = out / f"{stem}_last.png"
+    if not last.exists() and not media.last_frame(src, last):
+        raise LibraryError("couldn't extract the last frame")
+    result = {"video": seg.relative_to(paths.INPUT).as_posix(), "last_frame": last.relative_to(paths.INPUT).as_posix(),
+              "seconds": seconds, "clip_seconds": total, "has_audio": keep}
+    with _lock:
+        meta = _asset_meta()
+        meta.setdefault(result["video"], {}).update(has_audio=keep, duration=seconds,
+                                                    nickname=f"{stem} · last {seconds:g}s")
+        meta.setdefault(result["last_frame"], {}).setdefault("nickname", f"{stem} · last frame")
+        util.write_json(ASSETS_FILE, meta)
+    if loop:
+        first = out / f"{stem}_first.png"
+        if not first.exists() and not media.first_frame(src, first):
+            raise LibraryError("couldn't extract the first frame")
+        result["first_frame"] = first.relative_to(paths.INPUT).as_posix()
+        set_nickname(result["first_frame"], f"{stem} · first frame")
+    return result
 
 
 def output_as_input(output_rel: str) -> str:
