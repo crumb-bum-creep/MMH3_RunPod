@@ -109,8 +109,9 @@ function saveForm() {
 
 let sheetOnClose = null;
 let sheetKeys = null;  // extra key handling for the open sheet (the clip player's ← →)
+let sheetFiles = null;  // what files dropped or pasted on the open sheet do (a file picker sets it)
 function openSheet(title, html, onMount, onClose) {
-  sheetKeys = null;
+  sheetKeys = null; sheetFiles = null;
   $("#sheetTitle").textContent = title;
   $("#sheetBody").innerHTML = html;
   $("#sheet").hidden = false; $("#scrim").hidden = false;
@@ -181,20 +182,23 @@ function pickAsset({ title, kinds, max = 1 }) {
       const list = items.filter((a) => kinds.includes(a.kind));
       body.innerHTML = `
         <div class="row" style="margin-bottom:12px">
-          <button class="btn grow" data-up>${ICON.up} Upload from phone</button>
+          <button class="btn grow" data-up>${ICON.up} Upload</button>
         </div>
+        <p class="note faint" style="margin:-4px 0 10px">Or drop files here, or paste an image.</p>
         ${list.length ? `<div class="assets">${list.map((a) => assetTile(a, chosen.some((c) => c.file === a.file))).join("")}</div>`
         : `<div class="empty"><h2>Nothing here yet</h2><p>Upload ${kinds.join(" / ")} files from your phone.</p></div>`}
         ${max > 1 ? `<div class="sheet-foot"><button class="btn primary" data-use>Use ${chosen.length || ""} selected</button></div>` : ""}`;
-      $("[data-up]", body).onclick = async () => {
+      const take = async (files) => {
         try {
-          const up = await upload(await pickFiles(accept, max > 1));
-          if (!up.length) return;
+          const up = await upload(files.filter((f) => kinds.includes(fileKind(f))).slice(0, max));
+          if (!up.length) return files.length && toast(`Only ${kinds.join(" / ")} files here`, true);
           if (max === 1) { finish(up.slice(0, 1)); closeSheet(); return; }
           chosen = chosen.concat(up).slice(0, max);
           draw(body, await loadAssets(true));
         } catch (e) { fail(e); }
       };
+      sheetFiles = take;
+      $("[data-up]", body).onclick = async () => take(await pickFiles(accept, max > 1));
       $$(".asset", body).forEach((el) => el.onclick = () => {
         const a = list.find((x) => x.file === el.dataset.file);
         if (max === 1) { finish([a]); closeSheet(); return; }
@@ -214,6 +218,76 @@ function assetTile(a, sel = false) {
   return `<button class="asset${sel ? " sel" : ""}" data-file="${esc(a.file)}" title="${esc(a.nickname || nameOf(a.file))}">${img}<span class="check">${ICON.check}</span><span class="name">${esc(a.nickname || nameOf(a.file))}</span></button>`;
 }
 
+// ------------------------------------------------------------------ drag and drop, paste
+
+/* Files dropped anywhere, or pasted (an image copied in the browser or a screenshot), go where it
+   makes sense: into the open file picker, Create's references or frames, References, or Batches. */
+function fileKind(f) {
+  const t = (f.type || "").split("/")[0];
+  if (["image", "video", "audio"].includes(t)) return t;
+  const ext = (f.name || "").toLowerCase().split(".").pop();
+  if (["png", "jpg", "jpeg", "webp", "bmp"].includes(ext)) return "image";
+  if (["mp4", "mov", "mkv", "webm", "m4v", "avi"].includes(ext)) return "video";
+  if (["wav", "mp3", "flac", "m4a", "aac", "ogg"].includes(ext)) return "audio";
+  return ext === "zip" ? "zip" : "other";
+}
+function pastedFiles(dt) {
+  const files = [...(dt && dt.files ? dt.files : [])];
+  if (!files.length && dt && dt.items) for (const it of dt.items) { if (it.kind === "file") { const f = it.getAsFile(); if (f) files.push(f); } }
+  // clipboard images all arrive as "image.png": give each a name worth keeping
+  return files.map((f, i) => (/^image\.\w+$/.test(f.name || "") || !f.name)
+    ? new File([f], `pasted-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}${i ? `-${i}` : ""}.${(f.type.split("/")[1] || "png").replace("jpeg", "jpg")}`, { type: f.type })
+    : f);
+}
+async function handleFiles(files, target) {
+  if (!files.length) return;
+  if (!$("#sheet").hidden) { if (sheetFiles) await sheetFiles(files); else toast("Close this sheet to drop files here", true); return; }
+  try {
+    if (S.route === "create") return await createFiles(files, target);
+    if (S.route === "refs") { const media = files.filter((f) => ["image", "video", "audio"].includes(fileKind(f))); if (!media.length) return toast("Pictures, clips or audio only", true); await upload(media); toast(media.length > 1 ? `Uploaded ${media.length} files` : "Uploaded"); return render(); }
+    if (location.hash === "#more/batches") { const zips = files.filter((f) => fileKind(f) === "zip"); if (!zips.length) return toast("Drop .mmh3batch.zip files here", true); await importBatches(zips); return viewBatches(); }
+    toast("Open Create or References to add files", true);
+  } catch (e) { fail(e); }
+}
+async function createFiles(files, target) {
+  const slot = target && target.closest && target.closest("[data-slot]");
+  if (F.mode === "t2v" && !slot) {
+    const img = files.find((f) => fileKind(f) === "image");
+    if (!img) return toast("Text mode has no files: switch to Image or Reference", true);
+    F.mode = "i2v";  // an image dropped on Text mode means "start from this"
+  }
+  if (F.mode === "i2v" || slot) {
+    const imgs = files.filter((f) => fileKind(f) === "image");
+    if (!imgs.length) return toast("Frames are pictures", true);
+    const up = await upload(imgs.slice(0, slot ? 1 : 2));
+    if (slot) F[slot.dataset.slot] = up[0].file;
+    else for (const a of up) { if (!F.start_image) F.start_image = a.file; else F.end_image = a.file; }
+    saveForm(); render(); toast(up.length > 1 ? "Start and end frames set" : slot && slot.dataset.slot === "end_image" ? "End frame set" : F.end_image === up[0].file ? "End frame set" : "Start frame set");
+    return;
+  }
+  const media = files.filter((f) => ["image", "video", "audio"].includes(fileKind(f)));
+  if (!media.length) return toast("Pictures, clips or audio only", true);
+  const up = await upload(media);
+  for (const a of up) await addReference(a);
+  render(); toast(up.length > 1 ? `Added ${up.length} references` : "Added as a reference");
+}
+let dragDepth = 0;
+const hasFiles = (e) => [...((e.dataTransfer && e.dataTransfer.types) || [])].includes("Files");
+document.addEventListener("dragenter", (e) => { if (!hasFiles(e)) return; dragDepth++; document.body.classList.add("dropping"); });
+document.addEventListener("dragleave", (e) => { if (!hasFiles(e)) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) document.body.classList.remove("dropping"); });
+document.addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); });  // otherwise the browser opens the file
+document.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); dragDepth = 0; document.body.classList.remove("dropping");
+  handleFiles(pastedFiles(e.dataTransfer), e.target);
+});
+document.addEventListener("paste", (e) => {
+  const files = pastedFiles(e.clipboardData);
+  if (!files.length) return;  // ordinary text paste into a field
+  e.preventDefault();
+  handleFiles(files, document.activeElement);
+});
+
 // ------------------------------------------------------------------ CREATE
 
 /* The recipe Create will use: your pick if it's still offered (or is the audio/video
@@ -221,7 +295,8 @@ function assetTile(a, sel = false) {
 function recipeFor(mode) {
   const fam = S.boot.recipes[FAMILY[mode]];
   const id = F.recipe[FAMILY[mode]] || fam.default;
-  const offered = (r) => !fam.hidden.includes(r.id) || r.id === fam.av_recipe;
+  const ck = S.boot.checkpoints.find((c) => c.id === F.checkpoint);
+  const offered = (r) => !fam.hidden.includes(r.id) || r.id === fam.av_recipe || (ck && r.id === ck.recipe);
   return fam.recipes.find((r) => r.id === id && offered(r)) || fam.recipes.find((r) => r.id === fam.default) || fam.recipes[0];
 }
 function visibleRecipes(famId, current) {
@@ -237,6 +312,8 @@ function visibleRecipes(famId, current) {
 function syncAvRecipe() {
   if (F.mode !== "r2v") return;
   const now = F.refs.some((r) => r.kind === "video" || r.kind === "audio");
+  const ck = S.boot.checkpoints.find((c) => c.id === F.checkpoint);
+  if (ck && ck.recipe) { F.avState = now; return; }  // a checkpoint with its own recipe keeps it
   if (F.avState === undefined || F.avState === null) { F.avState = now; return; }
   if (now === F.avState) return;
   F.avState = now;
@@ -330,7 +407,7 @@ VIEWS.create = function () {
         <span class="grow"></span>
         <button class="btn small ghost" id="refsClear" ${F.refs.length ? "" : "disabled"}>Clear</button>
       </div>
-      <p class="note">Mention references in your prompt by their tag, like &lt;Picture 1&gt;. Auto does this for you.${(F.subjects || []).length ? " Subjects are &lt;Subject 1&gt;, &lt;Subject 2&gt;…: swapping one rewrites its lines and tags in the prompt." : ""}</p>
+      <p class="note">Drop files here or paste an image to add them. Mention references in your prompt by their tag, like &lt;Picture 1&gt;. Auto does this for you.${(F.subjects || []).length ? " Subjects are &lt;Subject 1&gt;, &lt;Subject 2&gt;…: swapping one rewrites its lines and tags in the prompt." : ""}</p>
     </section>` : ""}
 
     <section class="block">
@@ -393,6 +470,21 @@ VIEWS.create = function () {
   </div></div>`;
   bindCreate();
 };
+
+/* A checkpoint can name its own recipe (PRISM, TriPRISM). Picking it switches both families to that
+   recipe; picking another checkpoint puts a recipe that belonged to a checkpoint back to the default. */
+function syncCheckpointRecipe() {
+  const ck = S.boot.checkpoints.find((c) => c.id === F.checkpoint);
+  const owned = new Set(S.boot.checkpoints.map((c) => c.recipe).filter(Boolean));
+  let label = null;
+  for (const fam of ["fl2v", "ref2v"]) {
+    const r = ck && ck.recipe ? S.boot.recipes[fam].recipes.find((x) => x.id === ck.recipe) : null;
+    if (r) { if (F.recipe[fam] !== r.id) label = r.label; F.recipe[fam] = r.id; }
+    else if (owned.has(F.recipe[fam])) { delete F.recipe[fam]; label = label || "the default recipe"; }
+  }
+  F.adv = {}; F.recipeBeforeAv = null;
+  if (label) toast(`Using ${label}`);
+}
 
 // ------------------------------------------------------------------ tweak (edit a prompt by asking)
 
@@ -461,7 +553,7 @@ function effectiveRecipe() {
   return r;
 }
 
-const SCHED_DETAIL = { beta: "beta (alpha 0.6, beta 0.6)" };
+const SCHED_DETAIL = { beta: "beta (alpha 0.6, beta 0.6)", beta57: "beta57 (alpha 0.5, beta 0.7)", bong_tangent: "bong_tangent (RES4LYF)" };
 const REF_SIZE_DETAIL = { max: "max: full detail, short edge up to 2048 px", match: "match: scaled to the clip's pixel area" };
 
 function recipeSummary(r) {
@@ -497,16 +589,19 @@ function settingsSheet(title, o) {
   openSheet(title, `${settingsRows(o)}<p class="note">These are the values sent to ComfyUI. Every output keeps its own copy (Library → open a clip → Settings used).</p>`);
 }
 
-async function loadSamplerLists() {
-  if (!samplerLists) { try { samplerLists = await api("/api/choices"); } catch { /* ComfyUI starting */ } }
+/* Sampler and scheduler names from ComfyUI, re-read when the cached lists lack what a recipe uses
+   (a node pack such as RES4LYF added it, or ComfyUI was restarted since the page loaded). */
+async function loadSamplerLists(want = {}) {
+  const has = (l) => l && (!want.sampler || l.samplers.includes(want.sampler)) && (!want.scheduler || l.schedulers.includes(want.scheduler));
+  if (!has(samplerLists)) { try { samplerLists = await api("/api/choices"); } catch { /* ComfyUI starting */ } }
   return samplerLists || { samplers: [], schedulers: [] };
 }
 
 /* Create, view or edit a recipe. A built-in opens read-only with Duplicate. opts.select: use it in Create after saving. */
 async function recipeEditor(famId, recipe, opts = {}) {
   const fam = S.boot.recipes[famId];
-  const lists = await loadSamplerLists();
   const r = JSON.parse(JSON.stringify(recipe || { ...fam.recipes.find((x) => x.id === fam.default), id: null, builtin: false, label: "" }));
+  const lists = await loadSamplerLists({ sampler: r.sampler, scheduler: r.scheduler });
   const ro = !!r.builtin;
   const dis = ro ? "disabled" : "";
   const opt = (list, cur) => [...new Set([cur, ...list].filter(Boolean))].map((o) => `<option ${o === cur ? "selected" : ""}>${esc(o)}</option>`).join("");
@@ -769,7 +864,7 @@ function bindCreate() {
   const more = $("#moreBox"); more.ontoggle = () => { F.moreOpen = more.open; saveForm(); };
   const seed = $("#seed"); seed.onchange = () => { F.seed = seed.value; saveForm(); };
   const lock = $("#lockSeed"); lock.onchange = () => { F.lockSeed = lock.checked; if (lock.checked && !F.seed) F.seed = String(Math.floor(Math.random() * 1e12)); saveForm(); render(); };
-  $("#ck").onchange = (e) => { F.checkpoint = e.target.value; saveForm(); render(); };
+  $("#ck").onchange = (e) => { F.checkpoint = e.target.value; syncCheckpointRecipe(); saveForm(); render(); };
   $$("[data-count]", v).forEach((b) => b.onclick = () => { F.count = +b.dataset.count; saveForm(); render(); });
 
   $("#genBtn").onclick = () => submit(false);
@@ -779,9 +874,10 @@ function bindCreate() {
 let samplerLists = null;
 async function fillSamplerLists() {
   try {
-    if (!samplerLists) samplerLists = await api("/api/choices");
     const r = recipeFor(F.mode);
-    const fill = (id, list, cur) => { const el = $("#" + id); if (!el) return; el.innerHTML = list.map((o) => `<option ${o === cur ? "selected" : ""}>${esc(o)}</option>`).join(""); };
+    await loadSamplerLists({ sampler: F.adv.sampler ?? r.sampler, scheduler: F.adv.scheduler ?? r.scheduler });
+    if (!samplerLists) return;
+    const fill = (id, list, cur) => { const el = $("#" + id); if (!el) return; el.innerHTML = [...new Set([cur, ...list].filter(Boolean))].map((o) => `<option ${o === cur ? "selected" : ""}>${esc(o)}</option>`).join(""); };
     fill("advSampler", samplerLists.samplers, F.adv.sampler ?? r.sampler);
     fill("advScheduler", samplerLists.schedulers, F.adv.scheduler ?? r.scheduler);
   } catch { /* ComfyUI still starting: keep the recipe value only */ }
@@ -836,7 +932,7 @@ async function submit(compare) {
 
 // LoRA picker (catalog, filtered to what's installed)
 async function openLoraPicker(target) {
-  const list = target && target.list ? target.list : F.loras;
+  const picks = target && target.list ? target.list : F.loras;  // where the pick goes (Create, or a batch)
   const done = target && target.done ? target.done : () => { saveForm(); render(); };
   openSheet("Add a LoRA", `<div class="empty">Loading…</div>`, async (body) => {
     try {
@@ -844,10 +940,10 @@ async function openLoraPicker(target) {
       const fam = target && target.family ? target.family : FAMILY[F.mode];
       const items = data.items.filter((l) => l.installed && l.enabled !== false);
       const draw = (q = "") => {
-        const list = items.filter((l) => loraMatches(l, q));
+        const shown = items.filter((l) => loraMatches(l, q));
         const quick = S.loras.items.filter((l) => isQuick(l) && loraMatches(l, q));
         body.innerHTML = `<input type="search" id="lq" placeholder="Search your LoRAs" value="${esc(q)}">
-          <div style="margin-top:8px">${list.map((l) => `
+          <div style="margin-top:8px">${shown.map((l) => `
             <button class="lora item" data-key="${esc(l.key)}" style="width:100%;background:none;border:0;border-bottom:1px solid var(--line);text-align:left;color:inherit;cursor:pointer">
               <div class="lora-img">${l.image ? `<img src="${esc(l.image)}" alt="" loading="lazy">` : ICON.cube}</div>
               <div class="grow"><h3>${esc(l.nickname || l.key)}</h3>
@@ -866,8 +962,8 @@ async function openLoraPicker(target) {
         });
         $$("[data-key]", body).forEach((b) => b.onclick = () => {
           const l = items.find((x) => x.key === b.dataset.key);
-          if (list.some((x) => x.key === l.key)) return toast("Already added");
-          list.push({ key: l.key, file: l.untracked ? l.filename : undefined, nickname: l.nickname || l.key, strength: Number(l.recommended_strength || 1), families: l.families, active: l.active });
+          if (picks.some((x) => x.key === l.key)) return toast("Already added");
+          picks.push({ key: l.key, file: l.untracked ? l.filename : undefined, nickname: l.nickname || l.key, strength: Number(l.recommended_strength || 1), families: l.families, active: l.active });
           closeSheet(); done();
           if ((l.trigger_words || []).length) toast(`Triggers: ${l.trigger_words.slice(0, 3).join(", ")}`);
         });
@@ -2252,18 +2348,6 @@ async function viewSystem() {
       <div><span class="dot ${d.services.sage ? "ok" : ""}"></span><div class="grow">SageAttention</div><span class="sub">${d.services.sage ? "on" : "off"}</span></div></div>
     <p class="note faint" style="overflow-wrap:anywhere">ComfyUI flags: ${esc(d.comfy_args.join(" "))}</p>
 
-    ${(d.workflows || []).length ? `<div class="section-title"><h2>ComfyUI workflows</h2><span class="faint" style="font-size:12px">open them in ComfyUI → Workflows</span></div>
-    <div class="list">${d.workflows.map((w) => {
-      const issues = [...(w.missing_nodes || []).map((n) => `node ${n}`), ...(w.missing_models || []).map((m) => `model ${m}`)];
-      const dot = !w.installed ? (w.state === "failed" || w.state === "needs_token" ? "bad" : "warn") : issues.length ? "warn" : "ok";
-      const sub = !w.installed ? esc(w.error || (w.state === "missing" ? "not downloaded yet (downloads on boot)" : w.state))
-        : issues.length ? `Missing in this ComfyUI: ${esc(issues.join(", "))}` : `Ready · ${esc(w.path)}`;
-      const getModels = w.group && w.installed && (w.missing_models || []).length;
-      return `<div><span class="dot ${dot}"></span><div class="grow">${esc(w.title)}<div class="sub">${esc(w.note)}</div><div class="sub">${sub}</div></div>
-        ${getModels ? `<button class="btn small primary" data-wfgroup="${esc(w.group)}" title="Download the models this workflow needs (kept on later boots)">Get models</button>` : ""}
-        <button class="btn small" data-wf="${esc(w.id)}" title="${w.installed ? "Replace it with the original (your edits in ComfyUI are lost)" : "Download it now"}">${w.installed ? "Reset" : "Get"}</button></div>`;
-    }).join("")}</div>` : ""}
-
     <div class="section-title"><h2>Keys</h2></div>
     <div class="list">
       <div><span class="dot ${d.prompting.key ? "ok" : "bad"}"></span><div class="grow">OpenRouter (Auto prompts)<div class="sub">${d.prompting.key ? esc(d.prompting.key_source) : "not set"}</div></div><button class="btn small" id="keyBtn">${d.prompting.key ? "Change" : "Add"}</button></div>
@@ -2286,24 +2370,12 @@ async function viewSystem() {
     const a = b.dataset.act;
     try {
       if (a === "free") await api("/api/system/free", { body: { unload: b.dataset.unload === "1" } });
-      if (a === "restart-comfy") { if (!confirm("Restart ComfyUI? A running render will be lost.")) return; await api("/api/system/restart-comfy", { body: {} }); }
+      if (a === "restart-comfy") { if (!confirm("Restart ComfyUI? A running render will be lost.")) return; await api("/api/system/restart-comfy", { body: {} }); samplerLists = null; }
       if (a === "provision") await api("/api/system/provision", { body: { groups: ["core"] } });
       toast("Done"); setTimeout(viewSystem, 1500);
     } catch (e) { fail(e); }
   });
   bindGateSkip(v);
-  $$("[data-wfgroup]").forEach((b) => b.onclick = async () => {
-    b.disabled = true;
-    try { await api("/api/system/settings", { method: "PUT", body: { [`${b.dataset.wfgroup}_enabled`]: true } }); toast("Downloading the workflow's models… progress is under Models"); setTimeout(viewSystem, 1500); }
-    catch (e) { fail(e); b.disabled = false; }
-  });
-  $$("[data-wf]").forEach((b) => b.onclick = async () => {
-    const reset = b.textContent.trim() === "Reset";
-    if (reset && !confirm("Replace this workflow with the original from CivitAI? Changes you saved to it in ComfyUI are lost.")) return;
-    b.disabled = true;
-    try { await api("/api/system/workflows", { body: { id: b.dataset.wf, force: reset } }); toast(reset ? "Workflow reset" : "Workflow downloaded"); viewSystem(); }
-    catch (e) { fail(e); b.disabled = false; }
-  });
   $$("[data-set]").forEach((el) => el.onchange = () => {
     const val = el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value;
     api("/api/system/settings", { method: "PUT", body: { [el.dataset.set]: val } }).then(() => toast("Saved")).catch(fail);

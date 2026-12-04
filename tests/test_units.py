@@ -16,9 +16,12 @@ def test_every_recipe_resolves_and_names_real_models():
         mode = "t2v" if fam == "fl2v" else "r2v"
         for rid, r in spec["recipes"].items():
             resolved = recipes.resolve(mode, rid)
-            assert r["lora"] in models, rid
-            assert fam in models[r["lora"]]["used_by"], f"{rid} uses a LoRA for the other family"
-            assert models[r["lora"]].get("role") == "turbo", rid
+            if r["lora"] is None:  # a checkpoint's own recipe (turbo baked in)
+                assert rid in {c.get("recipe") for c in util.image_yaml("models.yaml")["checkpoints"].values()}, rid
+            else:
+                assert r["lora"] in models, rid
+                assert fam in models[r["lora"]]["used_by"], f"{rid} uses a LoRA for the other family"
+                assert models[r["lora"]].get("role") == "turbo", rid
             assert resolved["steps"] >= 1
         assert spec["av_recipe"] is None or spec["av_recipe"] in spec["recipes"]
 
@@ -188,7 +191,7 @@ def test_checkpoints_include_builtins_and_user(workspace):
     util.write_json(loras.CHECKPOINTS, {"items": [{"id": "civ1", "label": "Mine", "version_id": 1,
                                                    "files": {"fl2v": "diffusion_models/mine.safetensors"}}]})
     ids = {c["id"]: c for c in loras.checkpoints()}
-    assert {"prism", "stock", "civ1"} <= set(ids) and "eros" not in ids  # Eros beta5: only if on disk
+    assert {"prism", "triprism", "stock", "civ1"} <= set(ids) and "eros" not in ids
     assert loras.checkpoint_file("stock", "ref2v").endswith("ref2va_pruned_int8_convrot.safetensors")
     assert loras.checkpoint_file("civ1", "ref2v") is None
 
@@ -200,7 +203,7 @@ def test_legacy_record_normalization():
               "base_checkpoint": "eros_beta5_int8", "generation_profile": "fast"}
     n = library.normalize_record(legacy)
     assert n["aspect"] == "2:3" and n["prompt"] == "full prompt" and n["idea"] == "idea"
-    assert n["checkpoint"] == "eros" and n["loras"][0]["file"] == "x.safetensors"
+    assert n["checkpoint"] == "stock" and n["loras"][0]["file"] == "x.safetensors"
     assert n["recipe_id"] == "balanced"  # the old fast R2V recipe maps to balanced, never back to the drift
 
 
@@ -543,123 +546,6 @@ def test_a_crash_while_running_a_job_never_leaves_it_running(workspace, monkeypa
     assert job["status"] == "failed" and "something unexpected" in job["error"]
 
 
-def test_workflow_check_finds_missing_nodes_and_models(workspace):
-    from studio import workflows
-
-    vae = paths.MODELS / "vae" / "minimax_h3_video_vae_fp16.safetensors"
-    vae.parent.mkdir(parents=True, exist_ok=True)
-    vae.write_bytes(b"x")
-    wf = {"nodes": [
-        {"type": "VAELoader", "widgets_values": ["minimax_h3_t1_image_vae_step1597.safetensors"]},
-        {"type": "VAELoader", "widgets_values": ["minimax_h3_video_vae_fp16.safetensors"]},
-        {"type": "SomeCustomNode", "widgets_values": [1, "text"]},
-        {"type": "Note", "widgets_values": ["just a note.safetensors? no"]},
-        {"type": "1f2e-subgraph-id"}],
-        "definitions": {"subgraphs": [{"id": "1f2e-subgraph-id", "nodes": [
-            {"type": "UNETLoader", "widgets_values": ["models/diffusion_models/other_h3.safetensors", "default"]}]}]}}
-    out = workflows.check(wf, {"VAELoader", "UNETLoader"})
-    assert out["missing_nodes"] == ["SomeCustomNode"]
-    assert out["missing_models"] == ["minimax_h3_t1_image_vae_step1597.safetensors", "other_h3.safetensors"]
-    assert workflows.check(wf, None)["missing_nodes"] == []  # ComfyUI not up yet: nodes unchecked
-
-
-def test_workflows_install_from_civitai_and_keep_your_edits(workspace, monkeypatch):
-    import json
-
-    from studio import civitai, workflows
-
-    class Resp:
-        status_code = 200
-
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {"nodes": [{"type": "VAELoader", "widgets_values": ["x.safetensors"]}]}
-
-    calls = []
-    real = workflows.manifest()
-    civ_entry = {"id": "civ_test", "title": "A CivitAI workflow", "filename": "CivitAI test.json",
-                 "civitai": {"version_id": 123, "file_id": 456}, "needs": []}
-    monkeypatch.setattr(workflows, "manifest", lambda: {**real, "workflows": real["workflows"] + [civ_entry]})
-    monkeypatch.setattr(workflows.requests, "get", lambda url, **kw: calls.append(url) or Resp())
-    monkeypatch.delenv("CIVITAI_TOKEN", raising=False)
-    workflows.fetch()
-    manifest = workflows.manifest()["workflows"]
-    status = util.read_json(workflows.STATUS, {})
-    assert all(status[w["id"]]["state"] == "needs_token" for w in manifest if w.get("civitai"))
-    assert all(status[w["id"]]["state"] == "ready" for w in manifest if w.get("url"))  # Hugging Face: no token
-    assert sorted(calls) == sorted(w["url"] for w in manifest if w.get("url"))
-
-    calls.clear()
-    monkeypatch.setenv("CIVITAI_TOKEN", "tok")
-    workflows.fetch()
-    names = {w["filename"] for w in manifest}
-    assert {p.name for p in workflows.folder().iterdir()} == names
-    assert calls and all("token=tok" in u and "fileId=" in u for u in calls)  # only the CivitAI ones were missing
-    edited = workflows.folder() / sorted(names)[0]
-    edited.write_text(json.dumps({"nodes": [], "mine": True}))
-    calls.clear()
-    workflows.fetch()  # present: left alone
-    assert not calls and json.loads(edited.read_text())["mine"]
-    rows = {r["id"]: r for r in workflows.listing({"VAELoader"})}
-    assert all(r["installed"] and r["path"].startswith("Studio extras/") for r in rows.values())
-    assert civitai.token() == "tok"
-
-
-def test_workflow_adapt_maps_h3_names_and_mutes_optional_nodes():
-    """Shaped like the v1 image-edit workflow: an nvfp4 text encoder and an RMBG compare node
-    feeding its own SaveImage, next to the SaveImage that holds the actual edit."""
-    from studio import workflows
-
-    wf = {"nodes": [
-        {"id": 130, "type": "CLIPLoader", "widgets_values": ["qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "minimax", "default"]},
-        {"id": 149, "type": "ResizeImageMaskNode", "inputs": [], "widgets_values": []},
-        {"id": 154, "type": "AILab_ImageCompare", "inputs": [{"name": "image1", "link": 278}, {"name": "image2", "link": 279}]},
-        {"id": 165, "type": "SaveImage", "inputs": [{"name": "images", "link": 290}], "widgets_values": ["Edit"]},
-        {"id": 166, "type": "SaveImage", "inputs": [{"name": "images", "link": 291}], "widgets_values": ["Compare"]},
-        {"id": 114, "type": "LoadImage", "inputs": [], "widgets_values": ["x.png", "image"]}],
-        "links": [[278, 114, 0, 154, 0, "IMAGE"], [279, 149, 0, 154, 1, "IMAGE"],
-                  [290, 149, 0, 165, 0, "IMAGE"], [291, 154, 0, 166, 0, "IMAGE"]]}
-    out = workflows.adapt(wf, {"mute": ["AILab_ImageCompare"]})
-    by = {n["id"]: n for n in out["nodes"]}
-    assert by[130]["widgets_values"][0] == "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
-    assert by[154]["mode"] == workflows.MUTED and by[166]["mode"] == workflows.MUTED  # compare + its save
-    assert "mode" not in by[165] and "mode" not in by[114]  # the edit is still saved
-    known = {"CLIPLoader", "ResizeImageMaskNode", "SaveImage", "LoadImage"}
-    assert workflows.check(out, known)["missing_nodes"] == []  # muted nodes aren't reported
-
-
-def test_workflow_splice_rewires_an_empty_lora_loader_and_keeps_a_used_one():
-    """Shaped like the v2 image-edit workflow: an rgthree LoRA loader with no LoRAs
-    between the UNET loader and the guider/scheduler."""
-    from studio import workflows
-
-    def wf(lora_rows):
-        return {"nodes": [
-            {"id": 127, "type": "UNETLoader", "inputs": [], "outputs": [{"type": "MODEL", "links": [334]}]},
-            {"id": 196, "type": "Power Lora Loader (rgthree)", "widgets_values": [{}, {"type": "PowerLoraLoaderHeaderWidget"}, *lora_rows, ""],
-             "inputs": [{"type": "MODEL", "link": 334}, {"type": "CLIP", "link": None}],
-             "outputs": [{"type": "MODEL", "links": [332, 333]}, {"type": "CLIP", "links": [335]}]},
-            {"id": 126, "type": "BasicGuider", "inputs": [{"type": "MODEL", "link": 332}], "outputs": []},
-            {"id": 124, "type": "BasicScheduler", "inputs": [{"type": "MODEL", "link": 333}], "outputs": []},
-            {"id": 200, "type": "CLIPTextEncode", "inputs": [{"type": "CLIP", "link": 335}], "outputs": []}],
-            "links": [[332, 196, 0, 126, 0, "MODEL"], [333, 196, 0, 124, 0, "MODEL"],
-                      [334, 127, 0, 196, 0, "MODEL"], [335, 196, 1, 200, 0, "CLIP"]]}
-
-    out = workflows.adapt(wf([]), {"splice": ["Power Lora Loader (rgthree)"]})
-    by = {n["id"]: n for n in out["nodes"]}
-    assert 196 not in by
-    assert sorted(out["links"]) == [[332, 127, 0, 126, 0, "MODEL"], [333, 127, 0, 124, 0, "MODEL"]]
-    assert by[127]["outputs"][0]["links"] == [332, 333]
-    assert by[200]["inputs"][0]["link"] is None  # nothing fed the loader's CLIP
-    assert workflows.check(out, {"UNETLoader", "BasicGuider", "BasicScheduler", "CLIPTextEncode"})["missing_nodes"] == []
-
-    used = workflows.adapt(wf([{"on": True, "lora": "style.safetensors", "strength": 1}]),
-                           {"splice": ["Power Lora Loader (rgthree)"]})
-    assert any(n["id"] == 196 for n in used["nodes"])  # a loaded LoRA is never dropped silently
-
-
 def test_version_name_decides_when_no_file_says():
     files = civitai.classify_files([{"name": "heptagram_turboV10_int8.safetensors"},
                                     {"name": "heptagram_turboV10_bf16.safetensors"}], "Comfy Ref2va Pruned")
@@ -878,14 +764,45 @@ def test_continuation_cuts_the_tail_and_frames_for_continue_and_loop(workspace):
         library.continuation(r["last_frame"], "input")  # a picture can't be continued
 
 
-def test_prism_is_offered_for_every_mode_and_downloads_first(workspace):
+def test_prism_checkpoints_and_r2v_essentials_download_first(workspace):
     from studio import provision
 
-    assert loras.checkpoint_file("prism", "fl2v") == loras.checkpoint_file("prism", "ref2v")
-    assert loras.checkpoint_file("prism", "fl2v").endswith("PRISM_int8.safetensors")
-    core = [(mid, e) for mid, e in provision.manifest()["models"].items() if e.get("group", "core") == "core"]
+    for ck in ("prism", "triprism"):
+        assert loras.checkpoint_file(ck, "fl2v") == loras.checkpoint_file(ck, "ref2v")
+    assert loras.checkpoint_file("triprism", "ref2v").endswith("TriPRISM_TurboFusion_realism_int8_convrot.safetensors")
+    models = provision.manifest()["models"]
+    core = [(mid, e) for mid, e in models.items() if e.get("group", "core") == "core"]
     core.sort(key=lambda t: (-float(t[1].get("priority", 0)), float(t[1].get("min_mb", 0))))
-    assert core[0][0] == "prism_int8"
+    first = [mid for mid, _ in core[:6]]
+    assert set(first) == {"video_vae", "audio_vae", "taeh3", "text_encoder", "prism_int8", "triprism_turbofusion_int8"}
+    assert all(models[m]["group"] == "core" for m in first)
+
+
+def test_a_prism_job_doesnt_wait_for_the_stock_model(workspace):
+    from studio import provision
+
+    models = provision.manifest()["models"]
+    for mid in ("video_vae", "audio_vae", "text_encoder", "prism_int8"):
+        p = paths.MODELS / models[mid]["file"]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("wb") as f:
+            f.truncate(int((models[mid]["min_mb"] + 1) * 1024 * 1024))  # sparse
+    stock = paths.MODELS / models["ref2va_int8"]["file"]
+    stock.unlink(missing_ok=True)
+    ready, missing = provision.family_ready("ref2v", "prism", None)
+    assert ready, missing
+    ready, missing = provision.family_ready("ref2v", "stock", None)
+    assert not ready and "ref2va_int8" in missing
+
+
+def test_picking_a_checkpoint_offers_its_own_recipe_in_batches(workspace):
+    from studio import batches
+
+    item = {"mode": "r2v", "recipe": {"id": None}, "refs": [{"kind": "video"}]}
+    fields, reason, label = batches._recipe_fields(item, "ref2v", {"checkpoint": "triprism", "recipe": {}})
+    assert fields["recipe_id"] == "triprism" and not reason  # not the A/V recipe: the checkpoint's own
+    fields, _, _ = batches._recipe_fields(item, "ref2v", {"checkpoint": "stock", "recipe": {}})
+    assert fields["recipe_id"] == recipes.catalog()["ref2v"]["av_recipe"]
 
 
 def test_sage_probe_is_redone_for_a_new_image_and_skipped_without_the_package(workspace, monkeypatch):
@@ -908,3 +825,40 @@ def test_sage_probe_is_redone_for_a_new_image_and_skipped_without_the_package(wo
     assert supervisor.sage_ok({}) is True and calls == [1]  # cached for another image: probed again
     assert supervisor.sage_ok({}) is True and calls == [1]  # cached for this image: reused
     assert util.read_json(supervisor.SAGE_FILE)["image"] == __version__
+
+
+def test_restart_comfy_drops_the_cached_scheduler_lists(workspace):
+    """A node pack like RES4LYF adds schedulers; Studio must not keep serving the old lists."""
+    import asyncio
+
+    from aiohttp.test_utils import make_mocked_request
+
+    from studio import server
+    from studio.comfy import Comfy
+
+    class FakeComfy(Comfy):
+        def __init__(self):
+            super().__init__("http://127.0.0.1:1")
+            self.reads = 0
+
+        async def _req(self, method, path, **kw):
+            self.reads += 1
+            names = ["simple", "beta"] + (["beta57"] if self.reads > 1 else [])
+            return {"BasicScheduler": {"input": {"required": {"scheduler": [names]}}}}
+
+    class Runner:
+        jobs = {}
+        resident = ("ref2v", "x")
+
+    comfy = FakeComfy()
+    app = {"comfy": comfy, "runner": Runner()}
+
+    async def go():
+        assert "beta57" not in await comfy.choices("BasicScheduler", "scheduler")
+        assert "beta57" not in await comfy.choices("BasicScheduler", "scheduler")  # cached
+        req = make_mocked_request("POST", "/api/system/restart-comfy", match_info={"action": "restart-comfy"}, app=app)
+        await server.system_action(req)
+        assert "beta57" in await comfy.choices("BasicScheduler", "scheduler")  # re-read from ComfyUI
+    asyncio.run(go())
+    assert comfy.reads == 2 and (paths.STATE / "restart_comfy.request").exists()
+    (paths.STATE / "restart_comfy.request").unlink()

@@ -4,7 +4,7 @@
 # stages: sigma shift (omit `shift` to use ComfyUI's built-in 12 / 3) and
 # the extra low-noise sampling passes (`extend`). Everything else is a value.
 #
-#   lora      model id from models.yaml (the turbo LoRA)
+#   lora      model id from models.yaml (the turbo LoRA), or null for none (checkpoints with turbo baked in)
 #   strength  turbo LoRA strength
 #   steps     sampling steps (the turbo LoRA's NFE)
 #   sampler   KSamplerSelect sampler
@@ -15,7 +15,8 @@
 # `default` is what Create uses. `compare` is what the Compare button queues,
 # on one shared seed, so the difference you see is the recipe and nothing else.
 # `av_recipe` (R2V) is what Create switches to when a reference has video or
-# audio; omit it to never switch.
+# audio; omit it to never switch. A checkpoint with its own recipe (models.yaml `recipe:`)
+# keeps that recipe instead.
 #
 # These are the image's defaults. Your own recipes and choices (More → Recipes)
 # live in /workspace/mmh3/config/recipes.yaml and are layered on top.
@@ -55,6 +56,24 @@ families:
         sampler: euler
         scheduler: simple
         extend: {steps: 2, start: 0.8, end: 0.0, spacing: linear}
+      prism:
+        label: PRISM
+        note: For the PRISM checkpoint. No turbo LoRA (its Eros half is already turbo), 8 steps, Euler + beta, shift 12/3.
+        lora: null
+        strength: 0.0
+        steps: 8
+        sampler: euler
+        scheduler: beta
+        shift: [12.0, 3.0]
+      triprism:
+        label: TriPRISM
+        note: For the TriPRISM TurboFusion checkpoint. Turbo is baked in, so no turbo LoRA. 8 steps, Euler + beta57, shift 12/6.
+        lora: null
+        strength: 0.0
+        steps: 8
+        sampler: euler
+        scheduler: beta57
+        shift: [12.0, 6.0]
 
   ref2v:           # R2V
     default: balanced
@@ -101,3 +120,23 @@ families:
         scheduler: beta
         extend: {steps: 2, start: 0.8, end: 0.0, spacing: linear}
         ref_image_size: match
+      prism:
+        label: PRISM
+        note: For the PRISM checkpoint. No turbo LoRA (its Eros half is already turbo), 8 steps, Euler + beta, shift 12/3.
+        lora: null
+        strength: 0.0
+        steps: 8
+        sampler: euler
+        scheduler: beta
+        shift: [12.0, 3.0]
+        ref_image_size: max
+      triprism:
+        label: TriPRISM
+        note: For the TriPRISM TurboFusion checkpoint. Turbo is baked in, so no turbo LoRA. 8 steps, Euler + beta57, shift 12/6.
+        lora: null
+        strength: 0.0
+        steps: 8
+        sampler: euler
+        scheduler: beta57
+        shift: [12.0, 6.0]
+        ref_image_size: max

@@ -4,11 +4,9 @@
 #
 # group:
 #   core  - downloaded automatically on every boot until present
-#   legacy - not downloaded any more; listed only when already on the volume
-#   lokken - models for the two-pass Eros ComfyUI workflows; downloaded once you
-#           tap Get models in System -> ComfyUI workflows
 # used_by: which generation families need the file (fl2v = T2V/I2V, ref2v = R2V)
-# priority: higher starts downloading first (default 0); then smaller files first.
+# priority: higher starts downloading first (default 0); then smaller files first. The PRISM
+#           checkpoints and everything R2V needs come first, the stock models and T2V/I2V after.
 # revision: a Hugging Face commit to download from (default: main), for repos that move files.
 # role: turbo marks a turbo LoRA. A family only waits for the turbo LoRA its
 #       recipe uses, so a new one downloading never blocks the others.
@@ -19,6 +17,7 @@ models:
     hf: Comfy-Org/MiniMax-H3
     path: vae/minimax_h3_video_vae_fp16.safetensors
     group: core
+    priority: 11
     used_by: [fl2v, ref2v]
     min_mb: 100
 
@@ -27,6 +26,7 @@ models:
     hf: Comfy-Org/MiniMax-H3
     path: vae/minimax_h3_audio_vae_fp32.safetensors
     group: core
+    priority: 11
     used_by: [fl2v, ref2v]
     min_mb: 100
 
@@ -35,6 +35,7 @@ models:
     hf: Comfy-Org/MiniMax-H3
     path: text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
     group: core
+    priority: 10
     used_by: [fl2v, ref2v]
     min_mb: 1000
 
@@ -59,6 +60,7 @@ models:
     hf: Hearmeman/comfyui-template-assets
     path: vae_approx/taeh3.safetensors
     group: core
+    priority: 11
     used_by: []          # live previews only; generation works without it
     min_mb: 5
 
@@ -110,64 +112,41 @@ models:
     hf: OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM
     path: Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors
     group: core
-    priority: 10         # downloads first, so PRISM is ready before the stock models
+    priority: 10         # with TriPRISM and the R2V essentials, before the stock models
     used_by: []
     min_mb: 18000
 
-  eros_beta5_int8:
-    # No longer offered or downloaded; kept so a volume that already has it can still pick it.
-    file: diffusion_models/10Eros_Max_h3_hybrid_beta5_int8.safetensors
-    hf: TenStrip/10Eros-Max
-    path: 10Eros_Max_h3_hybrid_beta5_int8.safetensors
-    group: legacy
+  triprism_turbofusion_int8:
+    # Sulphur-3 x 10Eros Max x Singularity v2 Tri-PRISM, LightX2V Turbo-Fusion 8-step and the MMH3 Realism
+    # slider baked in (no turbo LoRA needed). INT8 ConvRot. The same file as civitai.red/models/3019421
+    # version 3488344, file 3397056, SHA-256 75e7dbd5...
+    file: diffusion_models/Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors
+    hf: OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion
+    path: Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors
+    group: core
+    priority: 10
     used_by: []
-    min_mb: 1000
-
-  # Two-pass Eros workflows (ComfyUI only; config/workflows.yaml). Optional group:
-  # downloaded from System -> ComfyUI workflows -> Get models, then kept on boot.
-  lokken_eros_b7_fix1:
-    # Eros Max beta7 fix1, LokkenJP's activation-learned W6A8/INT8 HQ (PDD heads baked in)
-    file: diffusion_models/10Eros_Max_h3_8stepTURBO_beta7_fix1_activation_learned_HQ.safetensors
-    hf: LokkenJP/TenEros_Max_optimized_learned
-    revision: b3c2377e0fd118778fc2c655c1cc3a6c1aa84eb7   # pinned: the repo is reorganised often (this file now lives under Older_ErosMax/)
-    path: 10Eros_Max_h3_8stepTURBO_beta7_fix1_activation_learned_HQ.safetensors
-    group: lokken
-    used_by: []
-    min_mb: 17000
-
-  latent_upscaler_2d:
-    file: latent_upscale_models/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors
-    hf: LBH-123-AI/Minimax_h3_latent_Upscaler
-    path: minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors
-    group: lokken
-    used_by: []
-    min_mb: 300
-
-  latent_upscaler_3d:
-    file: latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors
-    hf: LBH-123-AI/Minimax_h3_latent_Upscaler
-    path: minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors
-    group: lokken
-    used_by: []
-    min_mb: 600
+    min_mb: 19000
 
 # Base checkpoints selectable per generation. "stock" picks the family's own
 # diffusion model; any other entry replaces it for every family it lists.
+# recipe: the recipe Create switches to when you pick the checkpoint (same id in both families).
 checkpoints:
   prism:
     label: PRISM (Singularity v2 x Eros Max)
+    recipe: prism
     files:
       # Built from two Ref2VA finetunes, but it also works for T2V/I2V, so it's offered for every mode.
       fl2v: prism_int8
       ref2v: prism_int8
+  triprism:
+    label: TriPRISM TurboFusion (Sulphur-3 x Eros Max x Singularity v2)
+    recipe: triprism
+    files:
+      fl2v: triprism_turbofusion_int8
+      ref2v: triprism_turbofusion_int8
   stock:
     label: Stock H3 (INT8 ConvRot)
     files:
       fl2v: fl2va_int8
       ref2v: ref2va_int8
-  eros:
-    label: Eros Max beta5 (INT8)
-    hidden_unless_present: true
-    files:
-      fl2v: eros_beta5_int8
-      ref2v: eros_beta5_int8

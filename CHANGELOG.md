@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.8.0
+
+- **TriPRISM TurboFusion** (Singularity v2 x 10Eros Max, INT8, turbo baked in) is a default checkpoint.
+  It downloads first alongside PRISM and everything R2V needs (VAEs, text encoder, preview decoder).
+- **Checkpoint recipes.** PRISM gets its own recipe (no turbo, 8 steps, Euler, beta, shift 12/3) and
+  TriPRISM its own (no turbo, 8 steps, Euler, beta57, shift 12/6), neither with extra passes. Picking the
+  checkpoint picks its recipe in every mode, in Create and in Batches; the A/V switch to Legacy leaves it
+  alone.
+- **beta57 and bong_tangent schedulers** (RES4LYF, pinned, installed without its requirements plus
+  PyWavelets) in every scheduler dropdown and the Batch Planner. The image build fails if RES4LYF doesn't
+  load or beta57 isn't registered. Restart ComfyUI, and reconnecting to it, refresh Studio's cached
+  sampler and scheduler lists. Built-in defaults are unchanged.
+- **Drag and drop, paste.** Drop files anywhere, or paste an image, instead of opening the file picker:
+  into an open picker, Create's references or frames, References, or (zips) Batches.
+- Fixed: the LoRA picker said a LoRA was "already added" when it wasn't (2.7.0).
+- Fixed: a job on PRISM waited for the stock model of its mode to finish downloading.
+- **Removed:** the Eros two-pass ComfyUI workflows, their node packs and models, the Eros beta5 model, the
+  latent upscalers, and the System list's optional installs. Files already on a volume stay; Studio stops
+  managing them. Also removed: unused node packs from the image and dead code.
+
 ## 2.7.0
 
 - **Batches.** Plan prompts on your computer with `scripts/batch_planner.py` (the Batch Planner, now in

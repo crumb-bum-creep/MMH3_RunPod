@@ -265,11 +265,3 @@ def validate(r: dict[str, Any]) -> None:
             r["ref_image_size"] = "max"
         if r["ref_image_size"] not in REF_IMAGE_SIZES:
             raise RecipeError(f"ref_image_size must be one of {REF_IMAGE_SIZES}")
-
-
-def model_passes(r: dict[str, Any]) -> int:
-    """Rough count of transformer evaluations, for the UI's speed hint."""
-    passes = r["steps"]
-    if r.get("extend"):
-        passes += 2 * r["extend"]["steps"]
-    return passes

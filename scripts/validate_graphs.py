@@ -25,13 +25,20 @@ LORA_TEST = "test_user_lora.safetensors"
 
 
 def files_for(family: str, recipe: dict) -> dict[str, str]:
-    models = util.image_yaml("models.yaml")["models"]
+    """The files a job on this recipe loads. A checkpoint's own recipe (PRISM, TriPRISM: no turbo LoRA,
+    beta / beta57) runs on that checkpoint, so its file is validated too."""
+    manifest = util.image_yaml("models.yaml")
+    models = manifest["models"]
+    unet = "fl2va_int8" if family == "fl2v" else "ref2va_int8"
+    for ck in (manifest.get("checkpoints") or {}).values():
+        if ck.get("recipe") == recipe["id"] and family in (ck.get("files") or {}):
+            unet = ck["files"][family]
     return {
-        "unet": models["fl2va_int8" if family == "fl2v" else "ref2va_int8"]["file"],
+        "unet": models[unet]["file"],
         "text_encoder": models["text_encoder"]["file"],
         "video_vae": models["video_vae"]["file"],
         "audio_vae": models["audio_vae"]["file"],
-        "turbo": models[recipe["lora"]]["file"],
+        "turbo": models[recipe["lora"]]["file"] if recipe.get("lora") else "",
         "preview_vae": models["taeh3"]["file"],
     }
 
@@ -101,10 +108,10 @@ def main() -> int:
         if status == 200 and not body.get("node_errors"):
             post(args.comfy + "/queue", {"delete": [body.get("prompt_id")]})
             post(args.comfy + "/interrupt", {})
-            print(f"PASS {name:22} {len(prompt)} nodes")
+            print(f"PASS {name:28} {len(prompt)} nodes")
         else:
             failures += 1
-            print(f"FAIL {name:22} {json.dumps(body)[:1500]}")
+            print(f"FAIL {name:28} {json.dumps(body)[:1500]}")
     return 1 if failures else 0
 
 

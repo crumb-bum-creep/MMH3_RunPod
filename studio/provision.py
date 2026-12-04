@@ -1,6 +1,6 @@
 """Model provisioning: download what the manifest says is missing, with progress.
 
-Run as its own process (`python -m studio.provision [--group lokken]`) so a slow
+Run as its own process (`python -m studio.provision [--group core]`) so a slow
 download can never stall the UI or ComfyUI. Progress is written to
 /workspace/mmh3/state/provision.json, which the UI polls. A lock file makes
 concurrent runs a no-op, so it is always safe to start another.
@@ -73,8 +73,11 @@ def family_ready(family: str, checkpoint: str = "stock", turbo: str | None = Non
     from . import loras  # local import: loras pulls in the CivitAI client
 
     models = manifest().get("models") or {}
+    # A checkpoint's diffusion model only counts when it's the chosen one (checked below), so a job
+    # on PRISM never waits for the stock model to finish downloading.
+    ck_models = {mid for ck in (manifest().get("checkpoints") or {}).values() for mid in (ck.get("files") or {}).values()}
     missing = [mid for mid, e in models.items()
-               if family in (e.get("used_by") or []) and not is_present(e)
+               if family in (e.get("used_by") or []) and not is_present(e) and mid not in ck_models
                and (e.get("role") != "turbo" or mid == turbo)]
     rel = loras.checkpoint_file(checkpoint, family)
     if rel is None:
@@ -226,12 +229,6 @@ def run(groups: list[str]) -> int:
             pool.submit(_download, mid, entry, prog, int(cfg.get("retries", 4)))
     prog.running = False
     prog.flush()
-    if "core" in groups:
-        try:  # extra ComfyUI workflows (config/workflows.yaml); never blocks the models
-            from . import workflows
-            workflows.fetch()
-        except Exception as exc:
-            log.warning("workflow install failed: %s", exc)
     failed = [m for m, v in prog.models.items() if v.get("state") == "failed"]
     fcntl.flock(fd, fcntl.LOCK_UN)
     os.close(fd)
@@ -241,11 +238,9 @@ def run(groups: list[str]) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--group", action="append", default=None,
-                        help="manifest group(s) to fetch; default core (+lokken when enabled)")
+                        help="manifest group(s) to fetch; default core")
     args = parser.parse_args()
     groups = args.group or ["core"]
-    if args.group is None and util.settings().get("lokken_enabled"):
-        groups.append("lokken")  # the two-pass workflows' models, once you asked for them
     raise SystemExit(run(groups))
 
 

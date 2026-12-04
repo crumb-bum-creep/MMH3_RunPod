@@ -285,7 +285,6 @@ def normalize_record(meta: dict[str, Any]) -> dict[str, Any]:
                                 if k in r or k in ("shift", "extend")}
         return out
     aspect = str(meta.get("aspect_ratio") or "9:16").split(" ")[0]
-    ck = str(meta.get("base_checkpoint") or "stock")
     profile = str(meta.get("generation_profile") or "balanced").lower()
     recipe_id = {"fast": "fast", "fast4": "fast", "community": "upstream"}.get(profile, "balanced")
     if meta.get("mode") == "r2v" and recipe_id == "fast":
@@ -303,7 +302,7 @@ def normalize_record(meta: dict[str, Any]) -> dict[str, Any]:
         "end_image": meta.get("ending_image"),
         "refs": meta.get("refs") or [],
         "loras": [_legacy_lora(l) for l in (meta.get("loras") or []) if isinstance(l, dict)],
-        "checkpoint": "eros" if "eros" in ck.lower() else "stock",
+        "checkpoint": "stock",  # the old build's Eros beta5 isn't offered any more
         "recipe_id": recipe_id,
     }
 

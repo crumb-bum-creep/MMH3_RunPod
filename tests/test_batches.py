@@ -4,7 +4,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib.util
-import io
 import json
 import shutil
 import zipfile

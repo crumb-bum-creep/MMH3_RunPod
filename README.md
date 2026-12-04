@@ -26,9 +26,10 @@ stays available on 8188.
    | `COMFY_EXTRA_ARGS` | Optional. Extra ComfyUI flags, appended last. |
 
 5. **First boot.** Open port 7860. Studio is up within seconds and shows download progress. You
-   can queue jobs right away; they start once their models are on disk. **PRISM** (Singularity v2 x
-   Eros Max) downloads first and works in every mode, so you can render on it before the stock models
-   finish.
+   can queue jobs right away; they start once their models are on disk. The two PRISM checkpoints
+   (**PRISM** and **TriPRISM TurboFusion**, both Singularity v2 x 10Eros Max) and the shared VAEs and
+   text encoder download first. Both work in every mode, so you can render on them before the stock
+   models finish.
 6. **Restarting a stopped pod that RunPod migrates.** The new pod can start before RunPod has finished
    copying your old `/workspace` over. Studio checks for that before downloading anything: if the
    models aren't on the volume yet, it watches for a short while, and while files keep arriving it
@@ -56,6 +57,9 @@ stays available on 8188.
   through the rest (‹ ›, swipe or arrow keys), favorite it, group it, **Reuse** its exact settings,
   **Continue** (see below), use it **as a reference**, download it
   or delete it.
+- **Drag and drop, paste.** Drop files anywhere (or paste an image or screenshot) instead of using the
+  file picker: Create adds them as references or frames (drop on the end slot to set the end frame),
+  an open picker uploads them, References uploads them, and Batches imports dropped zips.
 - **References.** Upload images, clips and audio from your phone and save named **kits** of
   references to reuse in R2V. Tags like `<Picture 1>` are shown on each tile, and a clip's
   soundtrack can be toggled.
@@ -67,11 +71,6 @@ stays available on 8188.
   (or a variant) in a finished prompt: its line and reference tags are rewritten in place, other tags
   are renumbered if they move, and anything of the old subject still mentioned is listed, with
   *Tidy with AI* to fix just that. Plain references and kits work exactly as before.
-- **Eros two-pass workflows (ComfyUI).** LokkenJP's *H3 Turbo 2-Pass Eros b7* workflows (simple, and
-  advanced with RefMods) are in the same *Studio extras* folder, with their node packs in the image.
-  Their models (Eros beta7 fix1 HQ, 18.7 GB, plus the latent upscalers) are an optional download:
-  System → ComfyUI workflows → **Get models**, kept on later boots. They use the pod's own text
-  encoder, VAEs and preview decoder.
 - **More → LoRAs and models.** Your catalog, plus **Browse CivitAI** (search, bookmarks and your
   collections), with LoRAs and base checkpoints filtered to MiniMax H3, and **Add by link or id**:
   a CivitAI model page, download link, version id or AIR, a Hugging Face file or repo link (or
@@ -126,6 +125,19 @@ shift and extra low-noise passes. The graph never gets rewired.
 | | Balanced · shift 6 | Same at 6/3, like every other 768p turbo LoRA. Unpublished for Ref2V, so run a Compare. |
 | | Upstream v9 | Strength 0.85, default shift, extra passes. |
 | | Legacy · Euler | Ref2V turbo v0.1 at 0.85, 4 steps, Euler + Beta (0.6/0.6), extra passes 0.8 → 0, default shift. The low-drift baseline from the old build. Create switches to it automatically when you add a video or audio reference, and back when you remove it. |
+
+**Checkpoint recipes.** Picking a checkpoint that has its own recipe selects it in every mode (and
+picking another checkpoint puts the default back). Both have no turbo LoRA (it's baked in), 8 steps,
+Euler and no extra passes:
+
+| Checkpoint | Recipe | Scheduler | Shift |
+|---|---|---|---|
+| PRISM | **PRISM** | beta | 12/3 |
+| TriPRISM TurboFusion | **TriPRISM** | beta57 | 12/6 |
+
+**Schedulers.** RES4LYF adds **beta57** (beta with alpha 0.5, beta 0.7) and **bong_tangent** to every
+scheduler dropdown. They are options only: no built-in recipe besides TriPRISM uses them. *Restart
+ComfyUI* refreshes the lists.
 
 Every setting can be tuned per job under *Tune this recipe*, and *Full settings* shows exactly
 what will be sent to ComfyUI. Every output records the resolved recipe (Library → open a clip →

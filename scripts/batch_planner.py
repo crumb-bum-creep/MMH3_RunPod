@@ -1244,7 +1244,7 @@ const MODES = { t2v: "Text", i2v: "Image", r2v: "Reference" };
 const FAM = { t2v: "fl2v", i2v: "fl2v", r2v: "ref2v" };
 const ASPECT_RATIO = { "9:16": [9, 16], "16:9": [16, 9], "1:1": [1, 1], "2:3": [2, 3], "3:2": [3, 2], "3:4": [3, 4], "4:3": [4, 3], "21:9": [21, 9] };
 const SAMPLERS = ["euler", "euler_ancestral", "euler_cfg_pp", "heun", "dpm_2", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_sde", "dpmpp_3m_sde", "lcm", "res_multistep", "uni_pc", "ddim", "er_sde", "gradient_estimation"];
-const SCHEDULERS = ["simple", "normal", "beta", "karras", "exponential", "sgm_uniform", "linear_quadratic", "kl_optimal", "ddim_uniform"];
+const SCHEDULERS = ["simple", "normal", "beta", "beta57", "bong_tangent", "karras", "exponential", "sgm_uniform", "linear_quadratic", "kl_optimal", "ddim_uniform"];
 let S = {}, B = null, I = [], cur = null, previews = new Set(), undo = {}, saveT = null, saving = false, again = false;
 
 // ------------------------------------------------------------------ helpers
@@ -1897,6 +1897,32 @@ RECIPES = json.loads(r'''{
      "end": 0.0,
      "spacing": "linear"
     }
+   },
+   "prism": {
+    "label": "PRISM",
+    "note": "For the PRISM checkpoint. No turbo LoRA (its Eros half is already turbo), 8 steps, Euler + beta, shift 12/3.",
+    "lora": null,
+    "strength": 0.0,
+    "steps": 8,
+    "sampler": "euler",
+    "scheduler": "beta",
+    "shift": [
+     12.0,
+     3.0
+    ]
+   },
+   "triprism": {
+    "label": "TriPRISM",
+    "note": "For the TriPRISM TurboFusion checkpoint. Turbo is baked in, so no turbo LoRA. 8 steps, Euler + beta57, shift 12/6.",
+    "lora": null,
+    "strength": 0.0,
+    "steps": 8,
+    "sampler": "euler",
+    "scheduler": "beta57",
+    "shift": [
+     12.0,
+     6.0
+    ]
    }
   }
  },
@@ -1968,6 +1994,34 @@ RECIPES = json.loads(r'''{
      "spacing": "linear"
     },
     "ref_image_size": "match"
+   },
+   "prism": {
+    "label": "PRISM",
+    "note": "For the PRISM checkpoint. No turbo LoRA (its Eros half is already turbo), 8 steps, Euler + beta, shift 12/3.",
+    "lora": null,
+    "strength": 0.0,
+    "steps": 8,
+    "sampler": "euler",
+    "scheduler": "beta",
+    "shift": [
+     12.0,
+     3.0
+    ],
+    "ref_image_size": "max"
+   },
+   "triprism": {
+    "label": "TriPRISM",
+    "note": "For the TriPRISM TurboFusion checkpoint. Turbo is baked in, so no turbo LoRA. 8 steps, Euler + beta57, shift 12/6.",
+    "lora": null,
+    "strength": 0.0,
+    "steps": 8,
+    "sampler": "euler",
+    "scheduler": "beta57",
+    "shift": [
+     12.0,
+     6.0
+    ],
+    "ref_image_size": "max"
    }
   }
  }

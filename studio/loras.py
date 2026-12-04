@@ -321,9 +321,8 @@ def checkpoints() -> list[dict[str, Any]]:
     out = []
     for cid, ck in (m.get("checkpoints") or {}).items():
         files = {fam: models[mid]["file"] for fam, mid in (ck.get("files") or {}).items() if mid in models}
-        if ck.get("hidden_unless_present") and not any((paths.MODELS / rel).is_file() for rel in files.values()):
-            continue  # a retired download: only listed for volumes that already have it
-        out.append({"id": cid, "label": ck.get("label", cid), "files": files, "builtin": True})
+        out.append({"id": cid, "label": ck.get("label", cid), "files": files, "builtin": True,
+                    "recipe": ck.get("recipe")})
     for ck in (util.read_json(CHECKPOINTS, {}) or {}).get("items") or []:
         out.append({**ck, "builtin": False})
     for ck in out:
@@ -604,10 +603,6 @@ def _set_status(key: str, **values: Any) -> None:
         data.setdefault("items", {}).setdefault(key, {}).update(values)
         data["updated_at"] = time.time()
         util.write_json(STATUS, data)
-
-
-def _status(key: str) -> dict[str, Any]:
-    return ((util.read_json(STATUS, {}) or {}).get("items") or {}).get(key) or {}
 
 
 REFUSED = {

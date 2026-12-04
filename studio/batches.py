@@ -316,7 +316,10 @@ def _recipe_fields(item: dict[str, Any], family: str, opts: dict[str, Any]) -> t
     rid = rec.get("id")
     if rid in (None, "", "default"):
         rid = cat.get("default")
-        if family == "ref2v" and cat.get("av_recipe") and any(r.get("kind") in ("video", "audio") for r in item.get("refs") or []):
+        own = next((c.get("recipe") for c in loras.checkpoints() if c["id"] == opts.get("checkpoint")), None)
+        if own in (cat.get("recipes") or {}):
+            rid = own  # the checkpoint's own recipe (PRISM, TriPRISM), as Create does
+        elif family == "ref2v" and cat.get("av_recipe") and any(r.get("kind") in ("video", "audio") for r in item.get("refs") or []):
             rid = cat["av_recipe"]
         return {"recipe_id": rid, "overrides": {}}, None, (cat.get("recipes") or {}).get(rid, {}).get("label") or "Pod default"
     if rid in (cat.get("recipes") or {}):
@@ -417,7 +420,8 @@ def _check_item(item: dict[str, Any], doc: dict[str, Any], files: dict[str, str]
         if missing:
             warnings.append(f"the prompt mentions {', '.join(missing)} but there's no such reference")
     cat = recipes.catalog().get("ref2v") or {}
-    if (mode == "r2v" and not item.get("compare") and rfields.get("recipe_id") not in (None, cat.get("av_recipe"))
+    own = next((c.get("recipe") for c in loras.checkpoints() if c["id"] == opts["checkpoint"]), None)
+    if (mode == "r2v" and not item.get("compare") and rfields.get("recipe_id") not in (None, cat.get("av_recipe"), own)
             and cat.get("av_recipe") and any(r["kind"] in ("video", "audio") for r in refs)):
         warnings.append("video/audio reference on a recipe other than the audio/video one")
     gen = doc.get("generator") if isinstance(doc.get("generator"), dict) else {}

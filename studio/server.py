@@ -15,7 +15,7 @@ from typing import Any
 
 from aiohttp import web
 
-from . import __version__, batches, bootgate, civitai, graph, library, loras, memory, paths, prompting, provision, recipes, sources, subjects, util, workflows
+from . import __version__, batches, bootgate, civitai, graph, library, loras, memory, paths, prompting, provision, recipes, sources, subjects, util
 from .comfy import Comfy, ComfyError
 from .jobs import JobError, Runner
 
@@ -24,7 +24,7 @@ MAX_UPLOAD = 4 * 1024 ** 3
 SETTABLE = {
     "memory.unload_on_family_switch": bool, "memory.trim_after_job_above": float,
     "memory.idle_unload_above": float, "output.crf": int, "output.delete_silent_twin": bool,
-    "prompting.model": str, "prompting.reasoning_effort": str, "lokken_enabled": bool,
+    "prompting.model": str, "prompting.reasoning_effort": str,
     "civitai.domain": str, "preview.animated": bool,
 }
 LOG_FILES = {"comfyui": "comfyui.log", "studio": "studio.log", "provision": "provision.log",
@@ -96,7 +96,8 @@ async def index(request: web.Request) -> web.StreamResponse:
 
 def _checkpoints() -> list[dict[str, Any]]:
     return [{"id": c["id"], "label": c["label"], "available": c["available"], "builtin": c["builtin"],
-             "image": c.get("image"), "files": c.get("files") or {}, "download": c.get("download")}
+             "image": c.get("image"), "files": c.get("files") or {}, "download": c.get("download"),
+             "recipe": c.get("recipe")}
             for c in loras.checkpoints()]
 
 
@@ -630,20 +631,9 @@ async def system(request: web.Request) -> web.Response:
         "prompting": {"key": bool(prompting.api_key()), "key_source": prompting.key_source(),
                       "model": (s.get("prompting") or {}).get("model")},
         "civitai_token": bool(civitai.token()), "civitai_domain": civitai.base_url(),
-        "workflows": await asyncio.to_thread(workflows.listing, await _node_types(comfy)),
         "password": bool(_password()),
         "gate": bootgate.status(),
     })
-
-
-async def _node_types(comfy: Comfy) -> set[str] | None:
-    """Node types ComfyUI knows, or None while it's starting (then nodes aren't checked)."""
-    if not comfy.connected:
-        return None
-    try:
-        return set(await comfy.object_info())
-    except ComfyError:
-        return None
 
 
 def _get_dotted(d: dict[str, Any], key: str) -> Any:
@@ -658,8 +648,6 @@ async def system_settings(request: web.Request) -> web.Response:
         if key not in SETTABLE:
             return bad(f"{key} can't be changed here")
         util.save_setting(key, SETTABLE[key](value))
-    if body.get("lokken_enabled"):
-        _spawn_provision(["core", "lokken"])
     return ok()
 
 
@@ -688,15 +676,13 @@ async def system_action(request: web.Request) -> web.Response:
     elif action == "restart-comfy":
         (paths.STATE / "restart_comfy.request").touch()
         runner.resident = None
+        comfy.forget_object_info()  # its sampler/scheduler lists are re-read once it's back
     elif action == "provision":
-        _spawn_provision([g for g in (body.get("groups") or ["core"]) if g in ("core", "lokken")])
+        _spawn_provision([g for g in (body.get("groups") or ["core"]) if g == "core"])
     elif action == "gate-skip":
         bootgate.skip()
     elif action == "key":
         prompting.save_key(str(body.get("key") or ""))
-    elif action == "workflows":
-        status = await asyncio.to_thread(workflows.fetch, bool(body.get("force")), body.get("id") or None)
-        return ok({"status": status})
     else:
         return bad("unknown action", 404)
     return ok()

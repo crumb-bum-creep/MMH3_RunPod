@@ -120,6 +120,7 @@ class Comfy:
                 assert self.session is not None
                 async with self.session.ws_connect(url, heartbeat=20, max_msg_size=64 * 1024 * 1024) as ws:
                     self.connected = True
+                    self._object_info = None  # a (re)started ComfyUI may have other nodes, samplers, schedulers
                     log.info("connected to ComfyUI websocket")
                     await self._dispatch("studio_connected", {})
                     async for msg in ws:
