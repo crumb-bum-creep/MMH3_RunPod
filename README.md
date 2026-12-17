@@ -152,7 +152,7 @@ choices live in `/workspace/mmh3/config/recipes.yaml`, on top of the image's.
 
 The previous image ran ComfyUI 0.32, which sized its RAM cache and pinned memory against the
 *host's* RAM rather than the container's limit, so it kept caching until the pod was OOM-killed.
-ComfyUI fixed this in 0.34 (Comfy-Org/ComfyUI#15927), and this image is on the 0.36 line. On top
+ComfyUI fixed this in 0.34 (Comfy-Org/ComfyUI#15927), and this image is on the 0.45 line. On top
 of that fix, Studio:
 
 - **Unloads models when the family changes.** It feeds ComfyUI one job at a time; when the next

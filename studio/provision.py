@@ -82,9 +82,19 @@ def family_ready(family: str, checkpoint: str = "stock", turbo: str | None = Non
     rel = loras.checkpoint_file(checkpoint, family)
     if rel is None:
         missing.append(f"checkpoint '{checkpoint}' has no {family} model")
-    elif not (paths.MODELS / rel).is_file():
+    else:
         mid = next((m for m, e in models.items() if e["file"] == rel), None)
-        missing.append(mid or rel.split("/")[-1])
+        if mid is not None:
+            if not is_present(models[mid]):
+                missing.append(mid)
+        else:
+            p = paths.MODELS / rel
+            try:
+                ok = p.is_file() and p.stat().st_size > 0
+            except OSError:
+                ok = False
+            if not ok:
+                missing.append(rel.split("/")[-1])
     return (not missing, list(dict.fromkeys(missing)))
 
 
@@ -150,21 +160,31 @@ def _download(mid: str, entry: dict[str, Any], prog: _Progress, retries: int) ->
     stop = threading.Event()
 
     def watch() -> None:
+        last_done = 0
         while not stop.wait(2.0):
-            prog.set(mid, done=_incomplete_bytes(work))
+            cur = _incomplete_bytes(work)
+            if cur != last_done:
+                last_done = cur
+                prog.set(mid, done=cur)
 
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     try:
         last_exc: Exception | None = None
+        min_bytes = int(float(entry.get("min_mb", 1)) * MB)
         for attempt in range(1, retries + 1):
             try:
                 got = Path(hf_hub_download(repo_id=entry["hf"], filename=entry["path"], revision=entry.get("revision"),
                                            local_dir=work, token=token))
+                size = got.stat().st_size
+                if size < min_bytes or (total and size != total):
+                    raise RuntimeError(
+                        f"downloaded size mismatch for {mid}: got {size} bytes, expected {total or f'>={min_bytes}'}"
+                    )
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(got, dest)
                 shutil.rmtree(work, ignore_errors=True)
-                prog.set(mid, state="ready", done=total, error=None)
+                prog.set(mid, state="ready", done=size, error=None)
                 log.info("downloaded %s -> %s", mid, dest)
                 return
             except Exception as exc:
@@ -205,34 +225,44 @@ def run(groups: list[str]) -> int:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        os.close(fd)
         log.info("another provisioner is already running")
         return 0
-    from . import bootgate
+    try:
+        from . import bootgate
 
-    if not bootgate.is_open():
-        log.info("waiting: the volume may still be being copied in (%s)", bootgate.status().get("reason"))
-        util.write_json(STATUS_FILE, {"running": True, "models": {}, "waiting": True, "updated_at": time.time()})
-        bootgate.wait_open()
-        log.info("volume check done (%s); checking models", bootgate.status().get("reason"))
-    cfg = util.settings().get("provisioning") or {}
-    prog = _Progress()
-    todo = [(mid, e) for mid, e in (manifest().get("models") or {}).items()
-            if e.get("group", "core") in groups and not is_present(e)]
-    for mid, _ in todo:
-        prog.set(mid, state="queued", done=0, total=None, error=None)
-    if not todo:
-        log.info("all %s models present", "+".join(groups))
-    # Priority first (PRISM), then small files so previews/VAEs are usable while the big ones stream.
-    todo.sort(key=lambda t: (-float(t[1].get("priority", 0)), float(t[1].get("min_mb", 0))))
-    with ThreadPoolExecutor(max_workers=int(cfg.get("workers", 3))) as pool:
-        for mid, entry in todo:
-            pool.submit(_download, mid, entry, prog, int(cfg.get("retries", 4)))
-    prog.running = False
-    prog.flush()
-    failed = [m for m, v in prog.models.items() if v.get("state") == "failed"]
-    fcntl.flock(fd, fcntl.LOCK_UN)
-    os.close(fd)
-    return 1 if failed else 0
+        if not bootgate.is_open():
+            log.info("waiting: the volume may still be being copied in (%s)", bootgate.status().get("reason"))
+            util.write_json(STATUS_FILE, {"running": True, "models": {}, "waiting": True, "updated_at": time.time()})
+            bootgate.wait_open()
+            log.info("volume check done (%s); checking models", bootgate.status().get("reason"))
+        cfg = util.settings().get("provisioning") or {}
+        prog = _Progress()
+        todo = [(mid, e) for mid, e in (manifest().get("models") or {}).items()
+                if e.get("group", "core") in groups and not is_present(e)]
+        for mid, _ in todo:
+            prog.set(mid, state="queued", done=0, total=None, error=None)
+        if not todo:
+            log.info("all %s models present", "+".join(groups))
+        # Priority first (PRISM), then small files so previews/VAEs are usable while the big ones stream.
+        todo.sort(key=lambda t: (-float(t[1].get("priority", 0)), float(t[1].get("min_mb", 0))))
+        with ThreadPoolExecutor(max_workers=int(cfg.get("workers", 3))) as pool:
+            futures = [(mid, pool.submit(_download, mid, entry, prog, int(cfg.get("retries", 4)))) for mid, entry in todo]
+            for mid, fut in futures:
+                try:
+                    fut.result()
+                except Exception as exc:
+                    log.exception("unexpected error provisioning %s: %s", mid, exc)
+                    prog.set(mid, state="failed", error=str(exc)[:300])
+        prog.running = False
+        prog.flush()
+        failed = [m for m, v in prog.models.items() if v.get("state") == "failed"]
+        return 1 if failed else 0
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def main() -> None:

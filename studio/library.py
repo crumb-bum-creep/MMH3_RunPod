@@ -93,10 +93,13 @@ def _scan() -> list[dict[str, Any]]:
             except OSError:
                 continue
             rel = p.relative_to(paths.OUTPUT).as_posix()
-            meta = util.read_json(_sidecar(p), None)
+            side_name = f"{name}.h3.json"
+            meta = util.read_json(_sidecar(p), None) if side_name in names else None
             if not isinstance(meta, dict):
                 meta = legacy.get(rel) if isinstance(legacy.get(rel), dict) else {}
-            png = _preview_png(p)
+            png_base = re.sub(r"(?i)-audio$", "", stem)
+            png_name = next((c for c in (f"{png_base}.png", f"{stem}.png") if c in names), None)
+            png = (Path(root) / png_name) if png_name else None
             items.append({
                 "file": rel,
                 "size": st.st_size,
@@ -118,9 +121,15 @@ def refresh_index() -> dict[str, Any]:
 
 def index(max_age: float = 30.0) -> dict[str, Any]:
     idx = util.read_json(INDEX_FILE, None)
-    if not isinstance(idx, dict) or time.time() - float(idx.get("updated_at") or 0) > max_age:
-        idx = refresh_index()
-    return idx
+    if isinstance(idx, dict) and time.time() - float(idx.get("updated_at") or 0) <= max_age:
+        return idx
+    with _lock:
+        idx = util.read_json(INDEX_FILE, None)
+        if isinstance(idx, dict) and time.time() - float(idx.get("updated_at") or 0) <= max_age:
+            return idx
+        idx = {"updated_at": time.time(), "items": _scan()}
+        util.write_json(INDEX_FILE, idx)
+        return idx
 
 
 def library_meta() -> dict[str, Any]:
@@ -209,7 +218,7 @@ def delete_output(rel: str) -> None:
         seen = _seen()
         if seen["files"].pop(rel, None) is not None:
             util.write_json(SEEN_FILE, seen)
-    _reserve_number(p.parent, stem)
+        _reserve_number(p.parent, stem)
     refresh_index()
 
 
@@ -256,7 +265,9 @@ def write_sidecar(rel: str, record: dict[str, Any]) -> None:
 
 def thumb_for_output(rel: str) -> Path | None:
     src = safe_rel(paths.OUTPUT, rel)
-    key = hashlib.sha1(f"out:{rel}:{src.stat().st_mtime if src.exists() else 0}".encode()).hexdigest()[:20]
+    if not src.is_file():
+        return None
+    key = hashlib.sha1(f"out:{rel}:{src.stat().st_mtime}".encode()).hexdigest()[:20]
     dst = paths.THUMBS / f"{key}.jpg"
     if dst.exists():
         return dst
@@ -354,12 +365,13 @@ def save_upload(filename: str, data_iter_path: Path, subdir: str = paths.UPLOAD_
         raise LibraryError("unsupported file type")
     folder = paths.INPUT / subdir / time.strftime("%Y-%m")
     folder.mkdir(parents=True, exist_ok=True)
-    dst = folder / name
-    n = 1
-    while dst.exists():
-        dst = folder / f"{Path(name).stem}_{n}{Path(name).suffix}"
-        n += 1
-    os.replace(data_iter_path, dst)
+    with _lock:
+        dst = folder / name
+        n = 1
+        while dst.exists():
+            dst = folder / f"{Path(name).stem}_{n}{Path(name).suffix}"
+            n += 1
+        os.replace(data_iter_path, dst)
     rel = dst.relative_to(paths.INPUT).as_posix()
     info = media.probe(dst) if media.kind(dst) in ("video", "audio") else {}
     if info:
@@ -424,9 +436,10 @@ def thumb_for_asset(rel: str) -> Path | None:
 
 def use_soundtrack_default(rel: str) -> bool:
     """False for videos known to have no audio stream (keeps <Audio N> tags honest)."""
+    p = safe_rel(paths.INPUT, rel)
     entry = _asset_meta().get(rel) or {}
     if entry.get("has_audio") is None:
-        info = media.probe(paths.INPUT / rel)
+        info = media.probe(p)
         if info:
             with _lock:
                 meta = _asset_meta()
@@ -440,6 +453,8 @@ def use_soundtrack_default(rel: str) -> bool:
 def continue_frame(output_rel: str) -> str:
     """Extract an output's last frame into input/ and return its input-relative path."""
     src = safe_rel(paths.OUTPUT, output_rel)
+    if not src.is_file():
+        raise LibraryError("output video not found")
     dst = paths.INPUT / paths.UPLOAD_SUBDIR / "last_frames" / (Path(output_rel).stem + "_last.png")
     if not dst.exists() and not media.last_frame(src, dst):
         raise LibraryError("could not extract the last frame")

@@ -35,6 +35,8 @@ jobs:
           pip install pyyaml aiohttp requests pillow psutil huggingface_hub pytest numpy
           git clone --filter=blob:none https://github.com/Hearmeman24/ComfyUI-MiniMaxRefPack /tmp/refpack
           git -C /tmp/refpack checkout "$REFPACK_COMMIT"
+      - name: Check frontend JS syntax
+        run: node --check studio/web/app.js
       - name: Tests (unit + end to end against a fake ComfyUI)
         env: { MMH3_REFPACK_DIR: /tmp/refpack }
         run: python -m pytest -q tests

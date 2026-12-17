@@ -1,0 +1,11 @@
+.git
+.github
+tests
+CHANGELOG.md
+README.md
+*.log
+__pycache__
+*.pyc
+.env*
+prompt_lab_data
+mmh3_planner_data

@@ -108,18 +108,32 @@ def _check_zip(z: zipfile.ZipFile) -> dict[str, Any]:
     if not isinstance(assets, dict):
         raise BatchError("batch.json's assets aren't a list of files")
     for aid, a in assets.items():
-        f = str((a or {}).get("file") or "")
+        if not isinstance(a, dict):
+            raise BatchError(f"bad asset entry {aid}")
+        f = str(a.get("file") or "")
         if not ASSET_RE.match(str(aid)):
             raise BatchError(f"bad asset id {aid}")
         if not f.startswith("assets/") or f not in names:
-            raise BatchError(f"{(a or {}).get('name') or aid} is missing from the zip")
+            raise BatchError(f"{a.get('name') or aid} is missing from the zip")
         if media.kind(f) == "other":
-            raise BatchError(f"{(a or {}).get('name') or aid}: Studio can't use {Path(f).suffix or 'that'} files")
+            raise BatchError(f"{a.get('name') or aid}: Studio can't use {Path(f).suffix or 'that'} files")
         if a.get("kind") not in ("image", "video", "audio") or a["kind"] != media.kind(f):
             raise BatchError(f"{a.get('name') or aid} says it's {a.get('kind')!r} but its file is {media.kind(f)}")
     if not isinstance(doc.get("items") or [], list):
         raise BatchError("batch.json's items aren't a list")
     return doc
+
+
+def _existing_index() -> dict[str, Path]:
+    """Map imported content-hash asset ids to existing paths under input/mmh3/batches/."""
+    root = paths.INPUT / INPUT_SUB
+    if not root.is_dir():
+        return {}
+    out: dict[str, Path] = {}
+    for p in root.glob("*/*"):
+        if p.is_file():
+            out.setdefault(p.stem, p)
+    return out
 
 
 def _existing(aid: str) -> Path | None:
@@ -139,16 +153,23 @@ def import_zip(zip_path: Path, source: str | None = None) -> dict[str, Any]:
     with z:
         doc = _check_zip(z)
         bid = doc["id"]
+        assets = doc.get("assets") or {}
         stage = Path(tempfile.mkdtemp(prefix=f"batch-{bid}-", dir=_staging_root()))
+        to_probe: list[str] = []
         try:
+            existing_before = _existing_index()
             staged: dict[str, Path] = {}
-            for aid, a in doc["assets"].items():
-                if _existing(aid):
+            extracted = 0
+            for aid, a in assets.items():
+                if aid in existing_before:
                     continue  # verified when it was first imported
                 dst = stage / f"{aid}{Path(a['file']).suffix.lower()}"
                 h = hashlib.sha256()
                 with z.open(a["file"]) as src, dst.open("wb") as out:
                     while chunk := src.read(1 << 20):
+                        extracted += len(chunk)
+                        if extracted > MAX_TOTAL:
+                            raise BatchError(f"the zip unpacked past the {MAX_TOTAL // 1024 ** 3} GB limit")
                         h.update(chunk)
                         out.write(chunk)
                 digest = h.hexdigest()
@@ -156,11 +177,14 @@ def import_zip(zip_path: Path, source: str | None = None) -> dict[str, Any]:
                     raise BatchError(f"{a.get('name') or aid} is damaged in the zip (its checksum doesn't match)")
                 staged[aid] = dst
             with _lock:
+                existing_now = _existing_index()
                 target = paths.INPUT / INPUT_SUB / bid
                 files: dict[str, str] = {}
-                for aid, a in doc["assets"].items():
-                    p = _existing(aid)
+                for aid, a in assets.items():
+                    p = existing_now.get(aid)
                     if p is None:
+                        if aid not in staged:
+                            raise BatchError(f"asset {a.get('name') or aid} disappeared during import; retry")
                         target.mkdir(parents=True, exist_ok=True)
                         p = target / staged[aid].name
                         os.replace(staged[aid], p)
@@ -169,7 +193,7 @@ def import_zip(zip_path: Path, source: str | None = None) -> dict[str, Any]:
                     if a.get("label") or a.get("name"):
                         library.set_nickname(rel, str(a.get("label") or Path(a.get("name", "")).stem))
                     if a["kind"] in ("video", "audio"):
-                        library.remember_probe(rel)
+                        to_probe.append(rel)
                 d = paths.BATCHES / bid
                 updated = (d / "batch.json").is_file()
                 state = util.read_json(d / "state.json", {}) or {}
@@ -180,6 +204,11 @@ def import_zip(zip_path: Path, source: str | None = None) -> dict[str, Any]:
                 _save_state(bid, state)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
+    if to_probe:
+        meta = library._asset_meta()
+        for rel in to_probe:
+            if (meta.get(rel) or {}).get("has_audio") is None:
+                library.remember_probe(rel)
     return {"id": bid, "name": doc.get("name") or bid, "updated": updated}
 
 
@@ -208,12 +237,18 @@ def import_inbox(name: str) -> dict[str, Any]:
         raise BatchError("no such file in the inbox")
     result = import_zip(src, name)
     paths.BATCH_IMPORTED.mkdir(parents=True, exist_ok=True)
-    dst = paths.BATCH_IMPORTED / name
-    n = 1
-    while dst.exists():
-        dst = paths.BATCH_IMPORTED / f"{Path(name).stem}_{n}.zip"
-        n += 1
-    shutil.move(str(src), dst)
+    with _lock:
+        if not src.is_file():
+            return result
+        dst = paths.BATCH_IMPORTED / name
+        n = 1
+        while dst.exists():
+            dst = paths.BATCH_IMPORTED / f"{Path(name).stem}_{n}.zip"
+            n += 1
+        try:
+            shutil.move(str(src), dst)
+        except FileNotFoundError:
+            pass
     return result
 
 
@@ -231,14 +266,23 @@ def _clip_seconds(item: dict[str, Any]) -> float:
         return 0.0
 
 
-def summary(bid: str) -> dict[str, Any]:
-    doc, state = load(bid)
+def _safe_count(item: dict[str, Any]) -> int:
+    if item.get("compare"):
+        return 1
+    try:
+        return max(1, int(item.get("count") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def summary(bid: str, *, loaded: tuple[dict[str, Any], dict[str, Any]] | None = None) -> dict[str, Any]:
+    doc, state = loaded if loaded is not None else load(bid)
     items = [i for i in doc.get("items") or [] if isinstance(i, dict)]
     on = [i for i in items if i.get("enabled", True)]
     runs = state.get("runs") or []
     return {"id": bid, "name": doc.get("name") or bid, "notes": doc.get("notes") or "",
             "prompts": len(items), "enabled": len(on),
-            "seconds": round(sum(_clip_seconds(i) * (1 if i.get("compare") else int(i.get("count") or 1)) for i in on), 1),
+            "seconds": round(sum(_clip_seconds(i) * _safe_count(i) for i in on), 1),
             "modes": sorted({i.get("mode") for i in items if i.get("mode") in MODES}),
             "imported": state.get("imported"), "updated": bool(state.get("updated")), "source": state.get("source"),
             "last_run": ({"at": runs[-1].get("at"), "jobs": sum(len(v) for v in (runs[-1].get("jobs") or {}).values())}
@@ -287,25 +331,37 @@ def _options(opts: dict[str, Any] | None, state: dict[str, Any]) -> dict[str, An
     return o
 
 
-def _lora_picks(picks: list[dict[str, Any]], family: str) -> tuple[list[dict[str, Any]], list[str]]:
+def _lora_picks(picks: list[dict[str, Any]], family: str, *,
+                cat_items: list[dict[str, Any]] | None = None,
+                disk: set[str] | None = None) -> tuple[list[dict[str, Any]], list[str]]:
     """Create's picks that work for a family; the rest are skipped with a warning (never fail the run)."""
     keep, warn = [], []
-    names = {loras._key(e): e.get("nickname") for e in loras.catalog()}
+    if cat_items is None:
+        cat_items = loras.catalog()
+    if disk is None:
+        disk = loras._disk(loras.LORA_DIR)
+    by_key = {loras._key(e): e for e in cat_items}
     for p in picks:
-        _, w = loras.resolve_selection([{"key": str(p.get("key") or p.get("file") or ""), "file": p.get("file"),
-                                         "strength": float(p.get("strength", 1.0) or 1.0)}], family)
-        if w:
-            name = p.get("nickname") or names.get(str(p.get("key"))) or p.get("key")
+        key = str(p.get("key") or p.get("file") or "")
+        entry = by_key.get(key)
+        if entry is None:
+            keep.append(p)
+            continue
+        if not loras.files_for(entry, family, disk=disk):
+            name = p.get("nickname") or entry.get("nickname") or key
             warn.append(f"LoRA {name} skipped: no {FAMILY_NAMES[family]} file")
         else:
             keep.append(p)
     return keep, warn
 
 
-def _recipe_fields(item: dict[str, Any], family: str, opts: dict[str, Any]) -> tuple[dict[str, Any], str | None, str]:
+def _recipe_fields(item: dict[str, Any], family: str, opts: dict[str, Any], *,
+                   all_recipes: dict[str, Any] | None = None,
+                   own_recipe: str | None = None,
+                   _own_loaded: bool = False) -> tuple[dict[str, Any], str | None, str]:
     """(form fields, reason it can't queue or None, label shown). Rules from the batch format, first match wins."""
     rec = item.get("recipe") if isinstance(item.get("recipe"), dict) else {}
-    cat = recipes.catalog().get(family) or {}
+    cat = (all_recipes if all_recipes is not None else recipes.catalog()).get(family) or {}
     if item.get("compare"):
         return {"compare": True}, None, "Compare"
     pod = (opts.get("recipe") or {}).get(family)
@@ -316,7 +372,9 @@ def _recipe_fields(item: dict[str, Any], family: str, opts: dict[str, Any]) -> t
     rid = rec.get("id")
     if rid in (None, "", "default"):
         rid = cat.get("default")
-        own = next((c.get("recipe") for c in loras.checkpoints() if c["id"] == opts.get("checkpoint")), None)
+        own = own_recipe if _own_loaded else next(
+            (c.get("recipe") for c in loras._raw_checkpoints() if c["id"] == opts.get("checkpoint")), None
+        )
         if own in (cat.get("recipes") or {}):
             rid = own  # the checkpoint's own recipe (PRISM, TriPRISM), as Create does
         elif family == "ref2v" and cat.get("av_recipe") and any(r.get("kind") in ("video", "audio") for r in item.get("refs") or []):
@@ -331,7 +389,10 @@ def _recipe_fields(item: dict[str, Any], family: str, opts: dict[str, Any]) -> t
 
 
 def _check_item(item: dict[str, Any], doc: dict[str, Any], files: dict[str, str], opts: dict[str, Any],
-                picks: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+                picks: dict[str, list[dict[str, Any]]], *,
+                all_recipes: dict[str, Any] | None = None,
+                ck_entry: dict[str, Any] | None = None,
+                pod_sp: int | None = None) -> dict[str, Any]:
     """One item's form, or why it can't queue, plus quiet warnings."""
     reasons: list[str] = []
     warnings: list[str] = []
@@ -340,6 +401,11 @@ def _check_item(item: dict[str, Any], doc: dict[str, Any], files: dict[str, str]
     if mode not in MODES:
         return {"can_queue": False, "reasons": [f"unknown mode {mode!r}"], "warnings": [], "form": None, "recipe_label": ""}
     family = recipes.family_for(mode)
+    if all_recipes is None:
+        all_recipes = recipes.catalog()
+    if ck_entry is None:
+        ck_entry = next((c for c in loras._raw_checkpoints() if c["id"] == opts["checkpoint"]), {})
+    own = ck_entry.get("recipe")
     aspect = opts["aspect"] or item.get("aspect")
     if aspect not in graph.ASPECTS:
         reasons.append(f"unknown aspect {item.get('aspect')!r}")
@@ -391,9 +457,11 @@ def _check_item(item: dict[str, Any], doc: dict[str, Any], files: dict[str, str]
         for kind, most in graph.MAX_REFS.items():
             if sum((r or {}).get("kind") == kind for r in raw) > most:
                 reasons.append(f"at most {most} {kind} references")
-    if loras.checkpoint_file(opts["checkpoint"], family) is None:
+    if not (ck_entry.get("files") or {}).get(family):
         reasons.append(f"base model '{opts['checkpoint']}' has no {FAMILY_NAMES[family]} model")
-    rfields, rreason, rlabel = _recipe_fields(item, family, opts)
+    rfields, rreason, rlabel = _recipe_fields(
+        item, family, opts, all_recipes=all_recipes, own_recipe=own, _own_loaded=True
+    )
     if rreason:
         reasons.append(rreason)
     elif "recipe_inline" in rfields:
@@ -419,15 +487,16 @@ def _check_item(item: dict[str, Any], doc: dict[str, Any], files: dict[str, str]
         missing = sorted({f"<{k} {n}>" for k, n in TAG_RE.findall(str(item.get("prompt") or "")) if int(n) > have[k]})
         if missing:
             warnings.append(f"the prompt mentions {', '.join(missing)} but there's no such reference")
-    cat = recipes.catalog().get("ref2v") or {}
-    own = next((c.get("recipe") for c in loras.checkpoints() if c["id"] == opts["checkpoint"]), None)
+    cat = all_recipes.get("ref2v") or {}
     if (mode == "r2v" and not item.get("compare") and rfields.get("recipe_id") not in (None, cat.get("av_recipe"), own)
             and cat.get("av_recipe") and any(r["kind"] in ("video", "audio") for r in refs)):
         warnings.append("video/audio reference on a recipe other than the audio/video one")
-    gen = doc.get("generator") if isinstance(doc.get("generator"), dict) else {}
-    pod_sp = int(util.image_yaml("system_prompts.yaml").get("version") or 1)
-    if not final and gen.get("system_prompts_version") not in (None, pod_sp):
-        warnings.append("planned with other auto-prompt instructions than this pod's (drafted with the pod's)")
+    if not final:
+        gen = doc.get("generator") if isinstance(doc.get("generator"), dict) else {}
+        if pod_sp is None:
+            pod_sp = int(util.image_yaml("system_prompts.yaml").get("version") or 1)
+        if gen.get("system_prompts_version") not in (None, pod_sp):
+            warnings.append("planned with other auto-prompt instructions than this pod's (drafted with the pod's)")
 
     form = None
     if not reasons:
@@ -438,7 +507,7 @@ def _check_item(item: dict[str, Any], doc: dict[str, Any], files: dict[str, str]
             "prompt_mode": "manual" if final else "auto",
             "aspect": aspect, "megapixels": opts["megapixels"], "duration": duration,
             "checkpoint": opts["checkpoint"], "loras": picks.get(family) or [],
-            "seed": item.get("seed"), "count": item.get("count") or 1, "compare": bool(item.get("compare")),
+            "seed": item.get("seed"), "count": _safe_count(item), "compare": bool(item.get("compare")),
             "start_image": start, "end_image": end, "refs": refs,
             "batch": {"id": doc["id"], "item": item.get("id"), "name": doc.get("name") or doc["id"]},
             **{k: v for k, v in rfields.items() if k != "compare"},
@@ -446,27 +515,36 @@ def _check_item(item: dict[str, Any], doc: dict[str, Any], files: dict[str, str]
     return {"can_queue": not reasons, "reasons": reasons, "warnings": warnings, "form": form, "recipe_label": rlabel}
 
 
-def check(bid: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+def check(bid: str, opts: dict[str, Any] | None = None, *,
+          loaded: tuple[dict[str, Any], dict[str, Any]] | None = None) -> dict[str, Any]:
     """Every item with these options: can it queue, why not, and warnings. Plus run-wide notes."""
-    doc, state = load(bid)
+    doc, state = loaded if loaded is not None else load(bid)
     o = _options(opts, state)
     files = state.get("files") or {}
     items = [i for i in doc.get("items") or [] if isinstance(i, dict)]
     families = {recipes.family_for(i["mode"]) for i in items if i.get("mode") in MODES}
+    cat_items = loras.catalog() if families and o["loras"] else []
+    disk = loras._disk(loras.LORA_DIR) if cat_items else set()
     picks, notes = {}, []
     for fam in families:
-        picks[fam], w = _lora_picks(o["loras"], fam)
+        picks[fam], w = _lora_picks(o["loras"], fam, cat_items=cat_items, disk=disk)
         notes += [f"{x} (for {FAMILY_NAMES[fam]} prompts)" for x in w]
+    all_recipes = recipes.catalog()
+    ck_entry = next((c for c in loras._raw_checkpoints() if c["id"] == o["checkpoint"]), {})
+    pod_sp = int(util.image_yaml("system_prompts.yaml").get("version") or 1) if any(
+        i.get("prompt_mode") == "auto" for i in items
+    ) else None
     out = []
     for it in items:
-        c = _check_item(it, doc, files, o, picks)
+        c = _check_item(it, doc, files, o, picks, all_recipes=all_recipes, ck_entry=ck_entry, pod_sp=pod_sp)
         out.append({"id": it.get("id"), **{k: v for k, v in c.items() if k != "form"}, "_form": c["form"]})
     return {"options": o, "items": out, "notes": notes}
 
 
 def detail(bid: str) -> dict[str, Any]:
-    doc, state = load(bid)
-    c = check(bid)
+    loaded = load(bid)
+    doc, state = loaded
+    c = check(bid, loaded=loaded)
     files = state.get("files") or {}
     rows = []
     for it, chk in zip([i for i in doc.get("items") or [] if isinstance(i, dict)], c["items"]):
@@ -477,7 +555,7 @@ def detail(bid: str) -> dict[str, Any]:
                      "assets": [files.get(a) for a in ([it.get("start_image"), it.get("end_image")] if it.get("mode") == "i2v"
                                                        else [r.get("asset") for r in it.get("refs") or []])
                                 if a and files.get(a)]})
-    return {"batch": doc, "state": {k: v for k, v in state.items() if k != "files"}, "summary": summary(bid),
+    return {"batch": doc, "state": {k: v for k, v in state.items() if k != "files"}, "summary": summary(bid, loaded=loaded),
             "items": rows, "notes": c["notes"], "defaults": c["options"]}
 
 
@@ -485,8 +563,9 @@ def queue(bid: str, runner: Any, opts: dict[str, Any] | None = None) -> dict[str
     """Submit the selected items, in batch order (or grouped by family when asked)."""
     from .jobs import JobError
 
-    doc, state = load(bid)
-    c = check(bid, opts)
+    loaded = load(bid)
+    doc, state = loaded
+    c = check(bid, opts, loaded=loaded)
     o = c["options"]
     items = {i.get("id"): i for i in doc.get("items") or [] if isinstance(i, dict)}
     order = [i.get("id") for i in doc.get("items") or [] if isinstance(i, dict)]

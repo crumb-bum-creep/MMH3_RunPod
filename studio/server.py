@@ -115,16 +115,21 @@ async def boot(request: web.Request) -> web.Response:
     })
 
 
-async def state(request: web.Request) -> web.Response:
-    runner: Runner = request.app["runner"]
-    comfy: Comfy = request.app["comfy"]
-    prov = await asyncio.to_thread(provision.status)
+def _state_disk_info() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    prov = provision.status()
     fam = {}
     cat = recipes.catalog()
     for f in ("fl2v", "ref2v"):
         default = (cat.get(f) or {}).get("recipes", {}).get((cat.get(f) or {}).get("default"), {})
         ready, missing = provision.family_ready(f, turbo=default.get("lora"))
         fam[f] = {"ready": ready, "missing": missing}
+    return prov, fam, bootgate.status()
+
+
+async def state(request: web.Request) -> web.Response:
+    runner: Runner = request.app["runner"]
+    comfy: Comfy = request.app["comfy"]
+    prov, fam, gate = await asyncio.to_thread(_state_disk_info)
     downloading = [m for m in prov["models"].values() if m.get("state") in ("downloading", "queued")]
     return ok({
         **runner.snapshot(),
@@ -132,7 +137,7 @@ async def state(request: web.Request) -> web.Response:
         "memory": memory.read().as_dict(),
         "families": fam,
         "downloads": {"active": bool(downloading), "items": downloading},
-        "gate": bootgate.status(),
+        "gate": gate,
         "time": time.time(),
     })
 
@@ -249,7 +254,8 @@ async def groups_put(request: web.Request) -> web.Response:
 
 async def output_reuse(request: web.Request) -> web.Response:
     rel = request.query["file"]
-    item = next((i for i in library.index()["items"] if i["file"] == rel), None)
+    idx = await asyncio.to_thread(library.index)
+    item = next((i for i in idx["items"] if i["file"] == rel), None)
     if not item:
         return bad("no such output", 404)
     return ok(library.normalize_record(item.get("meta") or {}))
@@ -305,20 +311,18 @@ async def upload(request: web.Request) -> web.Response:
         if not part.filename:
             continue
         fd, tmp = tempfile.mkstemp(dir=tmpdir)
+        tmp_path = Path(tmp)
         size = 0
-        with os.fdopen(fd, "wb") as f:
-            while chunk := await part.read_chunk(1 << 20):
-                size += len(chunk)
-                if size > MAX_UPLOAD:
-                    f.close()
-                    os.unlink(tmp)
-                    return bad("file too large", 413)
-                f.write(chunk)
         try:
-            saved.append(await asyncio.to_thread(library.save_upload, part.filename, Path(tmp)))
-        except library.LibraryError:
-            os.unlink(tmp)
-            raise
+            with os.fdopen(fd, "wb") as f:
+                while chunk := await part.read_chunk(1 << 20):
+                    size += len(chunk)
+                    if size > MAX_UPLOAD:
+                        return bad("file too large", 413)
+                    await asyncio.to_thread(f.write, chunk)
+            saved.append(await asyncio.to_thread(library.save_upload, part.filename, tmp_path))
+        finally:
+            tmp_path.unlink(missing_ok=True)
     if not saved:
         return bad("no file received")
     return ok({"items": saved})
@@ -414,23 +418,24 @@ async def batches_import(request: web.Request) -> web.Response:
         if not part.filename:
             continue
         fd, tmp = tempfile.mkstemp(dir=tmpdir, suffix=".zip")
+        tmp_path = Path(tmp)
         size, too_big = 0, False
-        with os.fdopen(fd, "wb") as f:
-            while chunk := await part.read_chunk(1 << 20):
-                size += len(chunk)
-                if size > MAX_UPLOAD:
-                    too_big = True
-                    break
-                f.write(chunk)
         try:
+            with os.fdopen(fd, "wb") as f:
+                while chunk := await part.read_chunk(1 << 20):
+                    size += len(chunk)
+                    if size > MAX_UPLOAD:
+                        too_big = True
+                        break
+                    await asyncio.to_thread(f.write, chunk)
             if too_big:
                 errors.append({"file": part.filename, "error": "file too large"})
                 continue
-            imported.append(await asyncio.to_thread(batches.import_zip, Path(tmp), part.filename))
+            imported.append(await asyncio.to_thread(batches.import_zip, tmp_path, part.filename))
         except batches.BatchError as exc:
             errors.append({"file": part.filename, "error": str(exc)})
         finally:
-            Path(tmp).unlink(missing_ok=True)
+            tmp_path.unlink(missing_ok=True)
     if not imported and not errors:
         return bad("no file received")
     return ok({"imported": imported, "errors": errors})
@@ -463,10 +468,14 @@ async def batch_delete(request: web.Request) -> web.Response:
 
 # ---------------------------------------------------------------------- loras
 
-async def lora_list(request: web.Request) -> web.Response:
-    data = await asyncio.to_thread(loras.listing)
+def _lora_list_data() -> dict[str, Any]:
+    data = loras.listing()
     data["checkpoints"] = _checkpoints()
-    return ok(data)
+    return data
+
+
+async def lora_list(request: web.Request) -> web.Response:
+    return ok(await asyncio.to_thread(_lora_list_data))
 
 
 async def lora_upsert(request: web.Request) -> web.Response:
@@ -510,7 +519,11 @@ async def lora_sync(request: web.Request) -> web.Response:
 
 async def checkpoint_add(request: web.Request) -> web.Response:
     body = await request.json()
-    ck = await asyncio.to_thread(loras.add_checkpoint, int(body["version_id"]), body.get("file_id"), body.get("label"))
+    try:
+        vid = int(body["version_id"])
+    except (KeyError, TypeError, ValueError):
+        return bad("version_id must be a number")
+    ck = await asyncio.to_thread(loras.add_checkpoint, vid, body.get("file_id"), body.get("label"))
     return ok(ck)
 
 
@@ -532,7 +545,7 @@ async def checkpoint_delete(request: web.Request) -> web.Response:
 
 def _mark_installed(result: dict[str, Any]) -> dict[str, Any]:
     have = {str(e.get("version_id")) for e in loras.catalog()}
-    cks = {str(c.get("version_id")) for c in loras.checkpoints() if c.get("version_id")}
+    cks = {str(c.get("version_id")) for c in loras._raw_checkpoints() if c.get("version_id")}
     for item in result.get("items") or []:
         for v in item.get("versions") or []:
             v["installed"] = str(v.get("id")) in (cks if item.get("type") == "Checkpoint" else have)
@@ -552,7 +565,7 @@ async def install_lookup(request: web.Request) -> web.Response:
 def _mark_found(found: dict[str, Any]) -> dict[str, Any]:
     if found.get("source") == "civitai":
         have = {str(e.get("version_id")) for e in loras.catalog()} | {
-            str(c.get("version_id")) for c in loras.checkpoints() if c.get("version_id")}
+            str(c.get("version_id")) for c in loras._raw_checkpoints() if c.get("version_id")}
         found["installed"] = str(found.get("version_id")) in have
     return found
 
@@ -583,13 +596,21 @@ async def civitai_collections(request: web.Request) -> web.Response:
 
 async def civitai_collection(request: web.Request) -> web.Response:
     q = request.query
-    result = await asyncio.to_thread(civitai.collection_models, int(request.match_info["id"]),
+    try:
+        cid = int(request.match_info["id"])
+    except ValueError:
+        return bad("collection id must be a number")
+    result = await asyncio.to_thread(civitai.collection_models, cid,
                                      q.get("cursor") or None, q.get("kind", "all"), q.get("h3", "1") != "0")
     return ok(_mark_installed(result))
 
 
 async def civitai_version(request: web.Request) -> web.Response:
-    return ok(await asyncio.to_thread(civitai.version, int(request.match_info["id"])))
+    try:
+        vid = int(request.match_info["id"])
+    except ValueError:
+        return bad("version id must be a number")
+    return ok(await asyncio.to_thread(civitai.version, vid))
 
 
 # ---------------------------------------------------------------------- recipes
@@ -642,12 +663,35 @@ def _get_dotted(d: dict[str, Any], key: str) -> Any:
     return d
 
 
+def _coerce_setting(kind: type, value: Any) -> Any:
+    if kind is bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ("1", "true", "yes", "on"):
+                return True
+            if low in ("0", "false", "no", "off", ""):
+                return False
+            raise ValueError("must be true or false")
+        return bool(value)
+    return kind(value)
+
+
 async def system_settings(request: web.Request) -> web.Response:
     body = await request.json()
+    if not isinstance(body, dict):
+        return bad("settings must be a JSON object")
+    parsed: list[tuple[str, Any]] = []
     for key, value in body.items():
         if key not in SETTABLE:
             return bad(f"{key} can't be changed here")
-        util.save_setting(key, SETTABLE[key](value))
+        try:
+            parsed.append((key, _coerce_setting(SETTABLE[key], value)))
+        except (TypeError, ValueError):
+            return bad(f"invalid value for {key}")
+    for key, val in parsed:
+        util.save_setting(key, val)
     return ok()
 
 
@@ -656,8 +700,9 @@ def _spawn_provision(groups: list[str]) -> None:
     for g in groups:
         args += ["--group", g]
     env = dict(os.environ, PYTHONPATH=str(paths.IMAGE_ROOT))
-    subprocess.Popen(args, cwd=paths.IMAGE_ROOT, env=env, start_new_session=True,
-                     stdout=(paths.LOGS / "provision.log").open("ab"), stderr=subprocess.STDOUT)
+    with (paths.LOGS / "provision.log").open("ab") as logf:
+        subprocess.Popen(args, cwd=paths.IMAGE_ROOT, env=env, start_new_session=True,
+                         stdout=logf, stderr=subprocess.STDOUT)
 
 
 async def system_action(request: web.Request) -> web.Response:
@@ -707,7 +752,10 @@ async def logs(request: web.Request) -> web.Response:
     if not name:
         return bad("unknown log", 404)
     path = paths.LOGS / name
-    n = min(2000, int(request.query.get("lines", 300)))
+    try:
+        n = max(1, min(2000, int(request.query.get("lines", 300))))
+    except ValueError:
+        return bad("lines must be a number")
     try:
         with path.open("rb") as f:
             f.seek(0, 2)
@@ -744,14 +792,22 @@ async def on_startup(app: web.Application) -> None:
     runner = Runner(comfy)
     await runner.start()
     app["comfy"], app["runner"] = comfy, runner
+    bg: list[asyncio.Task] = []
     if bootgate.is_open():
-        await _after_gate()
+        await asyncio.to_thread(loras.ensure_seeded)
+        bg.append(asyncio.create_task(asyncio.to_thread(loras.sync), name="lora-sync"))
     else:
-        app["gate_task"] = asyncio.create_task(_after_gate())
-    asyncio.create_task(asyncio.to_thread(library.refresh_index))
+        bg.append(asyncio.create_task(_after_gate(), name="bootgate-wait"))
+    bg.append(asyncio.create_task(asyncio.to_thread(library.refresh_index), name="library-index"))
+    app["bg_tasks"] = bg
 
 
 async def on_cleanup(app: web.Application) -> None:
+    tasks = app.get("bg_tasks") or []
+    for t in tasks:
+        t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
     await app["runner"].stop()
     await app["comfy"].close()
 

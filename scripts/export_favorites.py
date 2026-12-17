@@ -41,11 +41,6 @@ def find_workspace() -> Path:
     sys.exit("Can't find the Studio workspace (expected /workspace/mmh3/data). Set MMH3_WORKSPACE.")
 
 
-WS = find_workspace()
-OUTPUT = WS / "ComfyUI" / "output"
-INPUT = WS / "ComfyUI" / "input"
-DATA = WS / "mmh3" / "data"
-CONFIG = WS / "mmh3" / "config"
 CONFIG_FILES = ("settings.yaml", "recipes.yaml", "system_prompts.yaml", "loras.yaml")  # never secrets.json
 STORED = {".mp4", ".png", ".jpg", ".jpeg", ".webp", ".webm", ".mov", ".mp3", ".m4a", ".ogg", ".flac"}
 
@@ -121,13 +116,14 @@ def fmt_time(ts) -> str:
         return ""
 
 
-def prompt_text(rel: str, s: dict, tags: dict[str, str]) -> str:
+def prompt_text(rel: str, s: dict, tags: list[tuple[str, str]] | dict[str, str]) -> str:
     lines = [f"# {rel}", ""]
     if s.get("idea") and s.get("idea") != s.get("prompt"):
         lines += ["## Idea", s["idea"].strip(), ""]
     lines += ["## Prompt", (s.get("prompt") or "(not recorded)").strip(), ""]
     if tags:
-        lines += ["## References (paths from the top of the zip)"] + [f"{t}  {f}" for f, t in tags.items()] + [""]
+        pairs = list(tags.items()) if isinstance(tags, dict) else list(tags)
+        lines += ["## References (paths from the top of the zip)"] + [f"{t}  {f}" for f, t in pairs] + [""]
     return "\n".join(lines)
 
 
@@ -140,7 +136,7 @@ def markdown(clips: list[dict], made: str) -> str:
             out += ["- **Video file not found on the volume**", ""]
             continue
         rec = s.get("recipe") or {}
-        bits = [s.get("mode", "").upper(), s.get("aspect"), f"{s['width']}x{s['height']}" if s.get("width") else None,
+        bits = [(s.get("mode") or "").upper(), s.get("aspect"), f"{s['width']}x{s['height']}" if s.get("width") else None,
                 f"{s['duration']}s" if s.get("duration") else None, f"seed {s.get('seed')}"]
         out.append("- " + " · ".join(str(b) for b in bits if b))
         out.append(f"- Model: {s.get('checkpoint') or '?'} · recipe {rec.get('label') or s.get('recipe_id') or '?'}"
@@ -159,13 +155,20 @@ def markdown(clips: list[dict], made: str) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Zip your Studio favorites with prompts, settings and references.")
     ap.add_argument("--group", help="only favorites in this Library group")
-    ap.add_argument("--out", type=Path, default=WS / "exports", help="folder for the zip (default /workspace/exports)")
+    ap.add_argument("--out", type=Path, default=None, help="folder for the zip (default /workspace/exports)")
     ap.add_argument("--list", action="store_true", help="list what would be exported and stop")
     args, _ = ap.parse_known_args()  # tolerate Jupyter's own argv under %run
 
-    lib = read_json(DATA / "output_library.json", {}) or {}
-    legacy = read_json(DATA / "output_meta.json", {}) or {}
-    nicknames = read_json(DATA / "assets.json", {}) or {}
+    ws = find_workspace()
+    output_dir = ws / "ComfyUI" / "output"
+    input_dir = ws / "ComfyUI" / "input"
+    data_dir = ws / "mmh3" / "data"
+    config_dir = ws / "mmh3" / "config"
+    out_dir = args.out or (ws / "exports")
+
+    lib = read_json(data_dir / "output_library.json", {}) or {}
+    legacy = read_json(data_dir / "output_meta.json", {}) or {}
+    nicknames = read_json(data_dir / "assets.json", {}) or {}
     favs = [(rel, v) for rel, v in (lib.get("videos") or {}).items()
             if isinstance(v, dict) and v.get("favorite") and (not args.group or v.get("group") == args.group)]
     if not favs:
@@ -174,7 +177,7 @@ def main() -> int:
 
     clips = []
     for rel, v in favs:
-        video = inside(OUTPUT, rel)
+        video = inside(output_dir, rel)
         exists = bool(video and video.is_file())
         rec = record_for(rel, video, legacy) if exists else {}
         clips.append({"source": rel, "video": video if exists else None, "record": rec, "library": v,
@@ -187,9 +190,9 @@ def main() -> int:
             print(("MISSING  " if not c["video"] else "") + c["source"], "|", (s.get("prompt") or "")[:90].replace("\n", " "))
         return 0
 
-    args.out.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
     made = time.strftime("%Y-%m-%d %H:%M")
-    dest = args.out / f"favorites-{time.strftime('%Y%m%d-%H%M%S')}{('-' + clean(args.group)) if args.group else ''}.zip"
+    dest = out_dir / f"favorites-{time.strftime('%Y%m%d-%H%M%S')}{('-' + clean(args.group)) if args.group else ''}.zip"
     tmp = dest.with_suffix(".zip.part")
     added_refs: dict[str, str] = {}
     entries = []
@@ -199,69 +202,73 @@ def main() -> int:
         comp = zipfile.ZIP_STORED if src.suffix.lower() in STORED else zipfile.ZIP_DEFLATED
         zf.write(src, arc, compress_type=comp)
 
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-        for n, c in enumerate(clips, 1):
-            rel = c["source"]
-            folder = f"clips/{n:0{width}d} {clean(Path(rel).stem)}"
-            s = summary(c["record"])
-            entry = {"folder": folder, "source": rel, "library": {k: c["library"].get(k) for k in ("group", "tags")},
-                     "created": fmt_time(s.get("created") or c["mtime"]), "settings": s, "assets": []}
-            if not c["video"]:
-                entry["missing"] = True
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            for n, c in enumerate(clips, 1):
+                rel = c["source"]
+                folder = f"clips/{n:0{width}d} {clean(Path(rel).stem)}"
+                s = summary(c["record"])
+                entry = {"folder": folder, "source": rel, "library": {k: c["library"].get(k) for k in ("group", "tags")},
+                         "created": fmt_time(s.get("created") or c["mtime"]), "settings": s, "assets": []}
+                if not c["video"]:
+                    entry["missing"] = True
+                    entries.append(entry)
+                    print(f"[{n}/{len(clips)}] missing on disk: {rel}")
+                    continue
+                print(f"[{n}/{len(clips)}] {rel}")
+                entry["video"] = f"{folder}/{c['video'].name}"
+                put(zf, c["video"], entry["video"])
+                png = first_frame(c["video"])
+                if png:
+                    entry["first_frame"] = f"{folder}/first-frame.png"
+                    put(zf, png, entry["first_frame"])
+
+                wanted = []  # (role, input rel, tag, ref details)
+                if s.get("start_image"):
+                    wanted.append(("start image", s["start_image"], "", {}))
+                if s.get("end_image"):
+                    wanted.append(("end image", s["end_image"], "", {}))
+                tags = s.get("reference_tags") or []
+                for i, ref in enumerate(s.get("refs") or []):
+                    if isinstance(ref, dict) and ref.get("file"):
+                        extra = {k: ref[k] for k in ("use_soundtrack", "crop", "trim") if ref.get(k) is not None}
+                        wanted.append((f"{ref.get('kind', 'reference')} reference", ref["file"],
+                                       tags[i] if i < len(tags) else "", extra))
+                tag_lines: list[tuple[str, str]] = []
+                for role, frel, tag, extra in wanted:
+                    asset = {"role": role, "input_path": frel, "tag": tag, **extra}
+                    nick = (nicknames.get(frel) or {}).get("nickname") if isinstance(nicknames.get(frel), dict) else None
+                    if nick:
+                        asset["nickname"] = nick
+                    src = inside(input_dir, frel)
+                    if frel in added_refs:
+                        asset["zip_path"] = added_refs[frel]
+                    elif src and src.is_file():
+                        arc = "references/" + src.relative_to(input_dir.resolve()).as_posix()
+                        put(zf, src, arc)
+                        added_refs[frel] = asset["zip_path"] = arc
+                    else:
+                        asset["missing"] = True
+                    entry["assets"].append(asset)
+                    tag_lines.append((asset.get("zip_path") or f"{frel} (missing)", tag or role))
+                zf.writestr(f"{folder}/prompt.txt", prompt_text(rel, s, tag_lines))
+                zf.writestr(f"{folder}/settings.json", json.dumps(c["record"], indent=2, default=str))
                 entries.append(entry)
-                print(f"[{n}/{len(clips)}] missing on disk: {rel}")
-                continue
-            print(f"[{n}/{len(clips)}] {rel}")
-            entry["video"] = f"{folder}/{c['video'].name}"
-            put(zf, c["video"], entry["video"])
-            png = first_frame(c["video"])
-            if png:
-                entry["first_frame"] = f"{folder}/first-frame.png"
-                put(zf, png, entry["first_frame"])
 
-            wanted = []  # (role, input rel, tag, ref details)
-            if s.get("start_image"):
-                wanted.append(("start image", s["start_image"], "", {}))
-            if s.get("end_image"):
-                wanted.append(("end image", s["end_image"], "", {}))
-            tags = s.get("reference_tags") or []
-            for i, ref in enumerate(s.get("refs") or []):
-                if isinstance(ref, dict) and ref.get("file"):
-                    extra = {k: ref[k] for k in ("use_soundtrack", "crop", "trim") if ref.get(k) is not None}
-                    wanted.append((f"{ref.get('kind', 'reference')} reference", ref["file"],
-                                   tags[i] if i < len(tags) else "", extra))
-            tag_lines = {}
-            for role, frel, tag, extra in wanted:
-                asset = {"role": role, "input_path": frel, "tag": tag, **extra}
-                nick = (nicknames.get(frel) or {}).get("nickname") if isinstance(nicknames.get(frel), dict) else None
-                if nick:
-                    asset["nickname"] = nick
-                src = inside(INPUT, frel)
-                if frel in added_refs:
-                    asset["zip_path"] = added_refs[frel]
-                elif src and src.is_file():
-                    arc = "references/" + src.relative_to(INPUT.resolve()).as_posix()
-                    put(zf, src, arc)
-                    added_refs[frel] = asset["zip_path"] = arc
-                else:
-                    asset["missing"] = True
-                entry["assets"].append(asset)
-                tag_lines[asset.get("zip_path") or f"{frel} (missing)"] = tag or role
-            zf.writestr(f"{folder}/prompt.txt", prompt_text(rel, s, tag_lines))
-            zf.writestr(f"{folder}/settings.json", json.dumps(c["record"], indent=2, default=str))
-            entries.append(entry)
-
-        configs = []
-        for name in CONFIG_FILES:
-            p = CONFIG / name
-            if p.is_file():
-                zf.write(p, f"config/{name}")
-                configs.append(f"config/{name}")
-        manifest = {"exported": made, "workspace": str(WS), "group": args.group, "count": len(entries),
-                    "config_files": configs, "clips": entries}
-        zf.writestr("manifest.json", json.dumps(manifest, indent=2, default=str))
-        zf.writestr("MANIFEST.md", markdown(entries, made))
-    os.replace(tmp, dest)
+            configs = []
+            for name in CONFIG_FILES:
+                p = config_dir / name
+                if p.is_file():
+                    zf.write(p, f"config/{name}")
+                    configs.append(f"config/{name}")
+            manifest = {"exported": made, "workspace": str(ws), "group": args.group, "count": len(entries),
+                        "config_files": configs, "clips": entries}
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2, default=str))
+            zf.writestr("MANIFEST.md", markdown(entries, made))
+        os.replace(tmp, dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
     missing = sum(1 for e in entries if e.get("missing")) + sum(1 for e in entries for a in e["assets"] if a.get("missing"))
     size = dest.stat().st_size / 1024 ** 2

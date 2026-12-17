@@ -483,3 +483,7 @@ details.more[open] > summary svg { transform: rotate(90deg); }
 
 /* Drag and drop */
 body.dropping::after { content: "Drop to upload"; position: fixed; inset: 10px; z-index: 100; display: grid; place-items: center; border: 2px dashed var(--amber); border-radius: var(--radius-m); background: color-mix(in srgb, var(--bg) 78%, transparent); color: var(--ink); font-weight: 700; font-size: 18px; pointer-events: none; }
+
+@media (max-width: 760px) {
+  input, select, textarea { font-size: 16px; }
+}

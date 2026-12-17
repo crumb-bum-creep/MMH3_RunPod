@@ -862,3 +862,144 @@ def test_restart_comfy_drops_the_cached_scheduler_lists(workspace):
     asyncio.run(go())
     assert comfy.reads == 2 and (paths.STATE / "restart_comfy.request").exists()
     (paths.STATE / "restart_comfy.request").unlink()
+
+
+def test_dockerfile_and_ci_commit_pins_match():
+    import re
+
+    root = Path(__file__).resolve().parent.parent
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    workflow = (root / ".github" / "workflows" / "studio.yml").read_text(encoding="utf-8")
+
+    wf_pins = dict(re.findall(r"^\s*(COMFY_COMMIT|REFPACK_COMMIT|KJ_COMMIT|VHS_COMMIT|RES4LYF_COMMIT):\s*([0-9a-f]+)", workflow, re.M))
+    assert set(wf_pins) == {"COMFY_COMMIT", "REFPACK_COMMIT", "KJ_COMMIT", "VHS_COMMIT", "RES4LYF_COMMIT"}
+    assert wf_pins["COMFY_COMMIT"] in dockerfile
+    for key, repo in (("KJ_COMMIT", "ComfyUI-KJNodes"), ("VHS_COMMIT", "ComfyUI-VideoHelperSuite"),
+                      ("REFPACK_COMMIT", "ComfyUI-MiniMaxRefPack"), ("RES4LYF_COMMIT", "RES4LYF")):
+        m = re.search(rf"install_node\s+{re.escape(repo)}\s+\S+\s+([0-9a-f]+)", dockerfile)
+        assert m and m.group(1) == wf_pins[key], f"{key} mismatch between Dockerfile and studio.yml"
+
+
+def test_library_soundtrack_default_rejects_path_traversal(workspace):
+    with pytest.raises(library.LibraryError):
+        library.use_soundtrack_default("../outside.mp4")
+    with pytest.raises(library.LibraryError):
+        library.use_soundtrack_default("sub/../../outside.mp4")
+
+
+def test_media_probe_returns_empty_on_ffprobe_failure(workspace, monkeypatch):
+    class Failed:
+        returncode = 1
+        stdout = ""
+
+    monkeypatch.setattr(media.subprocess, "run", lambda *a, **k: Failed())
+    assert media.probe(workspace / "missing.mp4") == {}
+
+
+def test_util_image_yaml_isolated_copy_and_atomic_write(workspace):
+    a = util.image_yaml("recipes.yaml")
+    b = util.image_yaml("recipes.yaml")
+    a["_mutated"] = True
+    assert "_mutated" not in b
+    target = workspace / "atomic_test.yaml"
+    util.write_yaml(target, {"k": "v"})
+    assert util.read_yaml(target) == {"k": "v"}
+    assert not list(workspace.glob(".atomic_test.yaml.*.tmp"))
+
+
+def test_sources_hf_url_encoding_and_datasets(monkeypatch):
+    from studio import sources
+
+    url = sources._hf_url({"repo": "datasets/user/repo", "revision": "main branch"}, "sub/my model v1.safetensors")
+    assert url == "https://huggingface.co/datasets/user/repo/resolve/main%20branch/sub/my%20model%20v1.safetensors"
+
+    seen = []
+
+    class FakeResp:
+        status_code = 200
+        def json(self):
+            return [{"type": "file", "path": "dir/cool model.safetensors", "size": 1024 * 1024}]
+        def raise_for_status(self):
+            pass
+
+    def fake_get(u, *a, **k):
+        seen.append(u)
+        return FakeResp()
+
+    monkeypatch.setattr(sources.requests, "get", fake_get)
+    found = sources.lookup(sources.parse("https://huggingface.co/datasets/owner/pack"))
+    assert seen and seen[0].startswith("https://huggingface.co/api/datasets/owner/pack/tree/main")
+    assert found["source"] == "hf"
+    assert found["files"][0]["url"] == "https://huggingface.co/datasets/owner/pack/resolve/main/dir/cool%20model.safetensors"
+
+
+def test_batches_import_zip_rejects_bad_assets_and_enforces_size_cap(workspace, monkeypatch):
+    import zipfile
+    from studio import batches
+
+    bad_zip = workspace / "bad_assets.zip"
+    with zipfile.ZipFile(bad_zip, "w") as z:
+        z.writestr("batch.json", json.dumps({
+            "format": batches.FORMAT, "version": batches.FORMAT_VERSION,
+            "id": "b_badassets1", "name": "Bad", "assets": {"a_0123456789ab": "not-a-dict"}, "items": []
+        }))
+    with pytest.raises(batches.BatchError):
+        batches.import_zip(bad_zip)
+
+    cap_zip = workspace / "over_cap.zip"
+    with zipfile.ZipFile(cap_zip, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("assets/a_0123456789ab.bin", b"A" * 4096)
+        z.writestr("batch.json", json.dumps({
+            "format": batches.FORMAT, "version": batches.FORMAT_VERSION,
+            "id": "b_overcap001", "name": "Cap",
+            "assets": {"a_0123456789ab": {"file": "assets/a_0123456789ab.bin", "name": "a.bin", "kind": "image"}},
+            "items": []
+        }))
+    monkeypatch.setattr(batches, "MAX_TOTAL", 1024)
+    with pytest.raises(batches.BatchError, match="unpacks to more than"):
+        batches.import_zip(cap_zip)
+
+
+def test_loras_safe_model_name_and_uninstall_url_lora(workspace):
+    assert loras._safe_model_name("../../evil/foo.safetensors") == "foo.safetensors"
+    assert loras._safe_model_name("..") == "model.safetensors"
+
+    fname = "url_test_lora.safetensors"
+    f = paths.MODELS / "loras" / fname
+    f.write_bytes(b"data")
+    part = f.with_suffix(f.suffix + ".part")
+    part.write_bytes(b"partial")
+    orig = loras.catalog()
+    try:
+        loras._save([{"filename": fname, "nickname": "URL Test", "source_url": "https://example.com/" + fname,
+                      "auto_install": True, "enabled": True,
+                      "files": [{"id": None, "name": fname, "url": "https://example.com/" + fname,
+                                 "family": "any", "role": "main", "install": True}]}])
+        skey = f"url:{fname}"
+        util.write_json(loras.STATUS, {"items": {skey: {"state": "failed", "error": "boom"}}})
+        loras.uninstall(fname)
+        assert not f.exists() and not part.exists()
+        st = ((util.read_json(loras.STATUS, {}) or {}).get("items") or {}).get(skey) or {}
+        assert st.get("state") is None and st.get("error") is None
+    finally:
+        loras._save(orig)
+
+
+def test_export_favorites_imports_cleanly_and_handles_edge_cases():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("export_favorites", Path(__file__).resolve().parent.parent / "scripts" / "export_favorites.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    md = mod.markdown([{"folder": "clips/1 test", "source": "MMH3/x.mp4", "settings": {"mode": None}, "assets": []}], "2026-01-01")
+    assert "clips/1 test" in md
+    txt = mod.prompt_text("MMH3/x.mp4", {"prompt": "hello"}, [("references/a.png", "start image"), ("references/a.png", "end image")])
+    assert "start image  references/a.png" in txt and "end image  references/a.png" in txt
+
+
+def test_system_prompts_v3_parity():
+    sp = util.image_yaml("system_prompts.yaml")
+    assert int(sp["version"]) == 3
+    for key in ("t2v_auto", "i2v_auto", "fl2v_auto", "l2v_auto", "r2v_auto"):
+        assert "double quotes" in sp["prompts"][key].lower(), f"missing on-screen text rule in {key}"
+

@@ -120,7 +120,9 @@ function openSheet(title, html, onMount, onClose) {
   if (onMount) onMount($("#sheetBody"));
 }
 function closeSheet() {
-  $$("#sheetBody video").forEach((v) => v.pause());
+  $$("#sheetBody video, #sheetBody audio").forEach((m) => { m.pause(); m.removeAttribute("src"); m.load(); });
+  $("#sheetBody").innerHTML = "";
+  sheetKeys = null; sheetFiles = null;
   $("#sheet").hidden = true; $("#scrim").hidden = true;
   document.body.style.overflow = "";
   const cb = sheetOnClose; sheetOnClose = null; if (cb) cb();
@@ -139,6 +141,8 @@ const VIEWS = {};
 function route() {
   const name = (location.hash || "#create").slice(1).split("/")[0] || "create";
   S.route = VIEWS[name] ? name : "create";
+  if (S.route !== "queue") releaseLivePreview();
+  lastQueueSig = null;
   $$("#tabs a").forEach((a) => a.classList.toggle("on", a.dataset.tab === S.route));
   window.scrollTo(0, 0);
   render();
@@ -152,7 +156,10 @@ function pickFiles(accept, multiple = true) {
   return new Promise((resolve) => {
     const input = $("#filePick");
     input.accept = accept; input.multiple = multiple; input.value = "";
-    input.onchange = () => resolve([...input.files]);
+    let settled = false;
+    const done = (files) => { if (!settled) { settled = true; resolve(files); } };
+    input.onchange = () => done([...input.files]);
+    input.oncancel = () => done([]);
     input.click();
   });
 }
@@ -268,8 +275,9 @@ async function createFiles(files, target) {
   const media = files.filter((f) => ["image", "video", "audio"].includes(fileKind(f)));
   if (!media.length) return toast("Pictures, clips or audio only", true);
   const up = await upload(media);
-  for (const a of up) await addReference(a);
-  render(); toast(up.length > 1 ? `Added ${up.length} references` : "Added as a reference");
+  let added = 0;
+  for (const a of up) if (await addReference(a)) added++;
+  render(); if (added) toast(added > 1 ? `Added ${added} references` : "Added as a reference");
 }
 let dragDepth = 0;
 const hasFiles = (e) => [...((e.dataTransfer && e.dataTransfer.types) || [])].includes("Files");
@@ -374,7 +382,7 @@ VIEWS.create = function () {
           <button data-auto="1" class="${F.auto ? "on" : ""}">${ICON.spark} Auto</button>
         </div>
       </div>
-      <textarea class="prompt" id="promptBox" placeholder="${F.auto ? "A short idea. Studio writes the full MiniMax prompt (shots, sound, music) when it's queued." : "integrated_multimodal_description: …\n\noverall_soundscape: …\n\nnon_diegetic_music: …"}">${esc(F.auto ? F.idea : F.prompt)}</textarea>
+      <textarea class="prompt" id="promptBox" placeholder="${F.auto ? "A short idea. Studio writes the full MiniMax prompt (shots, sound, music) when it's queued." : F.mode === "r2v" ? "subject_definitions:\n…\n\nsummary:\n…\n\ndetailed_description:\n…" : "integrated_multimodal_description: …\n\noverall_soundscape: …\n\nnon_diegetic_music: …"}">${esc(F.auto ? F.idea : F.prompt)}</textarea>
       ${F.auto ? `
         <div class="prompt-tools">
           <button class="btn small" id="draftBtn">${ICON.spark} ${drafted ? "Rewrite prompt" : "Preview the prompt"}</button>
@@ -673,8 +681,8 @@ function recipePasses(r) {
 
 function frameSlot(key, label) {
   const f = F[key];
-  if (!f) return `<div class="frame-slot" data-slot="${key}">${ICON.image}<br>${label}</div>`;
-  return `<div class="frame-slot filled" data-slot="${key}"><img src="${thumbIn(f)}" alt=""><button class="x" data-clear="${key}" aria-label="Remove">${ICON.x}</button><span class="cap">${label}</span></div>`;
+  if (!f) return `<div class="frame-slot" role="button" tabindex="0" data-slot="${key}">${ICON.image}<br>${label}</div>`;
+  return `<div class="frame-slot filled" role="button" tabindex="0" data-slot="${key}"><img src="${thumbIn(f)}" alt=""><button class="x" data-clear="${key}" aria-label="Remove">${ICON.x}</button><span class="cap">${label}</span></div>`;
 }
 
 function refCounts() {
@@ -790,11 +798,15 @@ function bindCreate() {
   });
 
   // frames
-  $$("[data-slot]", v).forEach((el) => el.onclick = async (e) => {
-    const key = el.dataset.slot;
-    if (e.target.closest("[data-clear]")) { F[key] = null; saveForm(); render(); return; }
-    const [a] = await pickAsset({ title: key === "start_image" ? "Start frame" : "End frame", kinds: ["image"] });
-    if (a) { F[key] = a.file; saveForm(); render(); }
+  $$("[data-slot]", v).forEach((el) => {
+    const activate = async (e) => {
+      const key = el.dataset.slot;
+      if (e.target && e.target.closest && e.target.closest("[data-clear]")) { F[key] = null; saveForm(); render(); return; }
+      const [a] = await pickAsset({ title: key === "start_image" ? "Start frame" : "End frame", kinds: ["image"] });
+      if (a) { F[key] = a.file; saveForm(); render(); }
+    };
+    el.onclick = activate;
+    el.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); activate(e); } };
   });
 
   // references
@@ -827,8 +839,16 @@ function bindCreate() {
   if (mp) {
     mp.oninput = () => { F.megapixels = Number(mp.value); saveForm(); const lab = mp.previousElementSibling; lab.innerHTML = `Quality <span class="num">${F.megapixels.toFixed(2)} MP</span> <span class="faint">${qualityName(F.megapixels)}</span>`; const [w, h] = resolution(F.aspect, F.megapixels); const hint = $(".block-head .hint.num", v); if (hint) hint.textContent = `${w}×${h} · ${(frames(F.duration) / 24).toFixed(2)} s · ${frames(F.duration)} frames`; };
   }
-  const dur = $("#dur"); dur.oninput = () => { F.duration = +dur.value; $("label[for=dur] .num").textContent = `${F.duration} s`; };
-  dur.onchange = () => { saveForm(); render(); };
+  const dur = $("#dur");
+  dur.oninput = () => {
+    F.duration = +dur.value;
+    $("label[for=dur] .num").textContent = `${F.duration} s`;
+    const [w, h] = resolution(F.aspect, F.megapixels);
+    const nf = frames(F.duration);
+    const hint = $(".block-head .hint.num", v);
+    if (hint) hint.textContent = `${w}×${h} · ${(nf / 24).toFixed(2)} s · ${nf} frames`;
+  };
+  dur.onchange = () => { saveForm(); };
 
   // recipes
   $$("[data-recipe]", v).forEach((b) => b.onclick = () => { F.recipe[FAMILY[F.mode]] = b.dataset.recipe; F.adv = {}; saveForm(); render(); });
@@ -894,8 +914,8 @@ async function makeReference(a) {
 }
 async function addReference(a) {
   const L = S.boot.limits.refs;
-  if (F.refs.filter((r) => r.kind === a.kind).length >= L[a.kind]) { toast(`At most ${L[a.kind]} ${a.kind} references`, true); return; }
-  F.refs.push(await makeReference(a)); saveForm();
+  if (F.refs.filter((r) => r.kind === a.kind).length >= L[a.kind]) { toast(`At most ${L[a.kind]} ${a.kind} references`, true); return false; }
+  F.refs.push(await makeReference(a)); saveForm(); return true;
 }
 
 function overridesPayload() {
@@ -939,11 +959,12 @@ async function openLoraPicker(target) {
       const data = await loadLoras(true);
       const fam = target && target.family ? target.family : FAMILY[F.mode];
       const items = data.items.filter((l) => l.installed && l.enabled !== false);
+      body.innerHTML = `<input type="search" id="lq" placeholder="Search your LoRAs"><div id="lpList"></div>`;
+      const box = $("#lpList", body);
       const draw = (q = "") => {
         const shown = items.filter((l) => loraMatches(l, q));
         const quick = S.loras.items.filter((l) => isQuick(l) && loraMatches(l, q));
-        body.innerHTML = `<input type="search" id="lq" placeholder="Search your LoRAs" value="${esc(q)}">
-          <div style="margin-top:8px">${shown.map((l) => `
+        box.innerHTML = `<div style="margin-top:8px">${shown.map((l) => `
             <button class="lora item" data-key="${esc(l.key)}" style="width:100%;background:none;border:0;border-bottom:1px solid var(--line);text-align:left;color:inherit;cursor:pointer">
               <div class="lora-img">${l.image ? `<img src="${esc(l.image)}" alt="" loading="lazy">` : ICON.cube}</div>
               <div class="grow"><h3>${esc(l.nickname || l.key)}</h3>
@@ -954,13 +975,17 @@ async function openLoraPicker(target) {
             </button>`).join("") || `<div class="empty"><h2>No LoRAs installed</h2><p>Browse CivitAI in More → LoRAs.</p></div>`}</div>
           ${quick.length ? `<div class="section-title"><h2>Quick install</h2><span class="faint" style="font-size:12px">tap Get, then add it once it's downloaded</span></div>
             <div class="list quick">${quick.map(quickRow).join("")}</div>` : ""}`;
-        const lq = $("#lq", body); lq.oninput = () => { const pos = lq.selectionStart; draw(lq.value); const n = $("#lq", body); n.focus(); n.setSelectionRange(pos, pos); };
-        $$("[data-get]", body).forEach((b) => b.onclick = async () => {
+        $$("[data-lkey]", box).forEach((el) => el.onclick = (e) => {
+          if (e.target.closest("[data-get]")) return;
+          const l = S.loras.items.find((x) => x.key === el.dataset.lkey);
+          if (l) loraSheet(l);
+        });
+        $$("[data-get]", box).forEach((b) => b.onclick = async () => {
           b.disabled = true;
           try { await api(`/api/loras/${encodeURIComponent(b.dataset.get)}/install`, { body: {} }); b.outerHTML = `<span class="faint" style="font-size:13px">Downloading…</span>`; }
           catch (e) { fail(e); b.disabled = false; }
         });
-        $$("[data-key]", body).forEach((b) => b.onclick = () => {
+        $$("[data-key]", box).forEach((b) => b.onclick = () => {
           const l = items.find((x) => x.key === b.dataset.key);
           if (picks.some((x) => x.key === l.key)) return toast("Already added");
           picks.push({ key: l.key, file: l.untracked ? l.filename : undefined, nickname: l.nickname || l.key, strength: Number(l.recommended_strength || 1), families: l.families, active: l.active });
@@ -968,11 +993,19 @@ async function openLoraPicker(target) {
           if ((l.trigger_words || []).length) toast(`Triggers: ${l.trigger_words.slice(0, 3).join(", ")}`);
         });
       };
+      const lq = $("#lq", body);
+      lq.oninput = () => draw(lq.value);
       draw();
     } catch (e) { fail(e); }
   });
 }
-async function loadLoras(force = false) { if (!S.loras || force) S.loras = await api("/api/loras"); return S.loras; }
+async function loadLoras(force = false) {
+  if (!S.loras || force) {
+    S.loras = await api("/api/loras");
+    if (S.loras && S.loras.checkpoints && S.boot) S.boot.checkpoints = S.loras.checkpoints;
+  }
+  return S.loras;
+}
 
 // ------------------------------------------------------------------ subjects (experimental)
 
@@ -1104,7 +1137,7 @@ function subjectPicker(n) {
     const list = S.subjects;
     body.innerHTML = list.length ? `<div class="subj-list">${list.map((s) => `<div class="subj-card" style="cursor:default">${subjThumb(s.refs)}<div class="grow" style="min-width:0"><h3>${esc(s.name)}</h3>
         <div class="var-pick"><button class="chip ${cur && cur.id === s.id && !cur.variant ? "on" : ""}" data-pick="${esc(s.id)}:">${(s.variants || []).length ? "Base" : "Use"}</button>${(s.variants || []).map((x) => `<button class="chip ${cur && cur.id === s.id && cur.variant === x.id ? "on" : ""}" data-pick="${esc(s.id)}:${esc(x.id)}">${esc(x.name)}</button>`).join("")}</div></div></div>`).join("")}</div>
-      ${n ? `<p class="note">The prompt keeps everything else: <Subject ${n}>'s definition line and its reference tags are rewritten, and other tags renumbered if they move.</p>` : ""}`
+      ${n ? `<p class="note">The prompt keeps everything else: &lt;Subject ${n}&gt;'s definition line and its reference tags are rewritten, and other tags renumbered if they move.</p>` : ""}`
       : `<div class="empty"><h2>No subjects yet</h2><p>Make one in References → Subjects.</p></div>`;
     $$("[data-pick]", body).forEach((b) => b.onclick = async () => {
       const [id, variant] = b.dataset.pick.split(":"); closeSheet();
@@ -1226,7 +1259,7 @@ function continueSheet({ file, source, seconds }) {
           prompt_mode: "auto", idea: "x", recipe_id: sameFam ? base.recipe_id : null, overrides: sameFam ? base.overrides : {} });
         F.avState = false;  // the video reference switches R2V to its audio/video recipe, as when you add one yourself
         F.auto = true; F.drafted = null; F.lockSeed = false;
-        F.idea = `Continue <Video 1> seamlessly: the new clip starts exactly on <Picture 1> (its last frame) and keeps its motion, camera, light${r.has_audio ? ", sound" : ""} and style.`
+        F.idea = `Continue <Video 1> seamlessly: the new clip starts exactly on <Picture 1> (its last frame) and keeps its motion, camera, light${r.has_audio ? ", sound (<Audio 1>)" : ""} and style.`
           + (r.first_frame ? " It ends exactly on <Picture 2> (the first frame of <Video 1>), so the new clip loops straight back into it." : "")
           + "\n\nWhat happens next: ";
         toast(r.first_frame ? "Loop set up in Reference mode. Say what happens in between." : "Set up in Reference mode. Say what happens next.");
@@ -1275,19 +1308,35 @@ function saveKitSheet(refs, kit) {
 
 function jobTitle(j) {
   let src = j.prompt_mode === "auto" && j.idea ? j.idea : j.prompt || j.idea || "";
+  const body = src.match(/(?:integrated_multimodal_description|detailed_description):\s*([\s\S]*)/i);
+  if (body) src = body[1];
   const shot = src.search(/\[Shot 1\]/i);
   if (shot >= 0) src = src.slice(shot);
   // Show the story, not MiniMax's field labels: drop "field_name:" prefixes and [Shot N] markers.
-  const line = src.split("\n").map((l) => l.replace(/^\s*[a-z_]+:\s*/i, "").replace(/\[Shot \d+\]\s*/gi, "").replace(/^For the target video,[^.]*\.\s*/i, "").trim()).find(Boolean);
+  const line = src.split("\n").map((l) => l
+    .replace(/^\s*[a-z_]+:\s*/i, "")
+    .replace(/\[Shot \d+\]\s*/gi, "")
+    .replace(/^For the target video,[^\n]*\s*/i, "")
+    .replace(/^How the reference pictures align[^\n]*\s*/i, "")
+    .trim()).find(Boolean);
   return line || MODES[j.mode] || "Clip";
 }
 function jobLabel(j) { return `${MODES[j.mode]} · ${esc(j.label || j.recipe_id)} · ${j.duration}s${j.group ? " · group" : ""}${j.batch ? ` · ${esc(j.batch.name)}` : ""}`; }
 
+let lastQueueSig = null;
 VIEWS.queue = function () {
   const L = S.live;
   if (!L) { $("#view").innerHTML = `<div class="page"><div class="empty">Loading…</div></div>`; return; }
   const running = L.pending.find((j) => ["running", "unloading", "drafting", "waiting"].includes(j.status));
   const waiting = L.pending.filter((j) => j !== running);
+  if (!running || !(running.preview_seq > 0)) releaseLivePreview();
+  const qSig = !running ? JSON.stringify({
+    paused: L.paused,
+    waiting: waiting.map((j) => [j.id, j.status, j.prompt, j.note]),
+    finished: L.finished.map((j) => [j.id, j.status, j.finished, j.error, j.output && j.output.file]),
+  }) : null;
+  if (!running && qSig === lastQueueSig && $("#view .page")) return;
+  lastQueueSig = qSig;
   $("#view").innerHTML = `
   <div class="page">
     <div class="page-head"><h1>Queue</h1><span class="spacer"></span>
@@ -1315,11 +1364,20 @@ VIEWS.queue = function () {
 // preview keeps playing instead of restarting, and each step's preview only replaces the
 // previous one once it has loaded (no blank flash between steps).
 const livePreview = { job: null, shown: null, next: null };
+function releaseLivePreview() {
+  for (const el of [livePreview.shown, livePreview.next]) {
+    if (!el) continue;
+    if (el.tagName === "VIDEO") { el.pause(); el.removeAttribute("src"); el.load(); }
+    else el.removeAttribute("src");
+    el.remove();
+  }
+  Object.assign(livePreview, { job: null, shown: null, next: null });
+}
 function mountPreview(j) {
   const slot = $("#nowSlot");
   if (!slot) return;
   const lp = livePreview;
-  if (lp.job !== j.id) Object.assign(lp, { job: j.id, shown: null, next: null });
+  if (lp.job !== j.id) { releaseLivePreview(); lp.job = j.id; }
   const src = `/api/jobs/${j.id}/preview?s=${j.preview_seq}`;
   const cur = lp.next || lp.shown;
   if (!cur || cur.dataset.src !== src) {
@@ -1330,8 +1388,12 @@ function mountPreview(j) {
     else el.alt = "Live preview";
     el.addEventListener(video ? "loadeddata" : "load", () => {
       if (lp.next !== el) return;
-      if (lp.shown) lp.shown.remove();
+      if (lp.shown) {
+        if (lp.shown.tagName === "VIDEO") { lp.shown.pause(); lp.shown.removeAttribute("src"); lp.shown.load(); }
+        lp.shown.remove();
+      }
       Object.assign(lp, { shown: el, next: null }); el.hidden = false;
+      if (video) el.play().catch(() => {});
     }, { once: true });
     el.addEventListener("error", () => { if (lp.next === el) { el.remove(); lp.next = null; } }, { once: true });
     el.hidden = !!lp.shown;
@@ -1339,7 +1401,10 @@ function mountPreview(j) {
     lp.next = el;
     el.src = src;
   }
-  for (const el of [lp.shown, lp.next]) if (el && el.parentNode !== slot) slot.appendChild(el);
+  for (const el of [lp.shown, lp.next]) if (el && el.parentNode !== slot) {
+    slot.appendChild(el);
+    if (el.tagName === "VIDEO") el.play().catch(() => {});
+  }
 }
 
 function progressOf(j) {
@@ -1407,7 +1472,7 @@ function jobSheet(j) {
         holder.innerHTML = tweakBox({ hidden: !jp.value.trim(), canUndo: stack.length > 0 });
         bindTweak($("#tweak", holder), {
           ctx: () => ({ mode: j.mode, idea: j.idea, aspect: j.aspect, megapixels: j.megapixels, duration: j.duration,
-            start_image: j.start_image, end_image: j.end_image, refs: j.refs }),
+            start_image: j.start_image, end_image: j.end_image, refs: j.refs, subjects: j.subjects || [] }),
           get: () => jp.value,
           set: (text) => { jp.value = text; j.prompt = text; mount(); api(`/api/jobs/${j.id}/prompt`, { body: { prompt: text } }).then(pollSoon).catch(fail); },
           push: (prev) => stack.push(prev),
@@ -1424,18 +1489,15 @@ function jobSheet(j) {
 }
 function jobToRecord(j) {
   return { mode: j.mode, prompt_mode: j.prompt_mode, idea: j.idea, prompt: j.prompt, aspect: j.aspect, megapixels: j.megapixels,
-    duration: j.duration, seed: j.seed, start_image: j.start_image, end_image: j.end_image, refs: j.refs,
+    duration: j.duration, seed: j.seed, start_image: j.start_image, end_image: j.end_image, refs: j.refs, subjects: j.subjects || [],
     loras: j.lora_picks || [], checkpoint: j.checkpoint, recipe_id: j.recipe_id, overrides: j.overrides };
 }
 
 // ------------------------------------------------------------------ LIBRARY
 
-VIEWS.library = async function () {
+function drawLibrary() {
   const v = $("#view");
-  if (!S.outputs) v.innerHTML = `<div class="page"><div class="page-head"><h1>Library</h1></div><div class="empty">Loading…</div></div>`;
-  try { S.outputs = await api("/api/outputs"); } catch (e) { fail(e); return; }
-  updateLibBadge();
-  if (S.route !== "library") return;
+  if (!S.outputs || S.route !== "library") return;
   const { items, groups } = S.outputs;
   const f = S.lib.filter;
   const fresh = items.filter((i) => i.new).length;
@@ -1458,12 +1520,19 @@ VIEWS.library = async function () {
     ${f === "compare" ? compareGroups(list) : list.length ? `<div class="contact">${list.map(shot).join("")}</div>`
       : `<div class="empty"><h2>${emptyMsg[0]}</h2><p>${emptyMsg[1]}</p></div>`}
   </div>`;
-  $$("[data-f]").forEach((b) => b.onclick = () => { S.lib.filter = b.dataset.f; render(); });
-  $$("[data-g]").forEach((b) => b.onclick = () => { S.lib.filter = "group"; S.lib.group = b.dataset.g; render(); });
+  $$("[data-f]").forEach((b) => b.onclick = () => { S.lib.filter = b.dataset.f; drawLibrary(); });
+  $$("[data-g]").forEach((b) => b.onclick = () => { S.lib.filter = "group"; S.lib.group = b.dataset.g; drawLibrary(); });
   $$("[data-out]").forEach((b) => b.onclick = () => openOutput(items.find((i) => i.file === b.dataset.out), S.lib.list));
   $$("[data-cmp]").forEach((b) => b.onclick = () => openCompare(items.filter((i) => i.meta && i.meta.group === b.dataset.cmp)));
   $("#grpBtn").onclick = groupsSheet;
   const sa = $("#seenAll"); if (sa) sa.onclick = () => api("/api/outputs/seen", { body: { all: true } }).then(() => { toast("All marked as watched"); render(); }).catch(fail);
+}
+VIEWS.library = async function () {
+  const v = $("#view");
+  if (!S.outputs) v.innerHTML = `<div class="page"><div class="page-head"><h1>Library</h1></div><div class="empty">Loading…</div></div>`;
+  try { S.outputs = await api("/api/outputs"); } catch (e) { fail(e); return; }
+  updateLibBadge();
+  drawLibrary();
 };
 
 /* "T2V_00042" from "MMH3/T2V_00042-audio.mp4" */
@@ -1516,7 +1585,7 @@ function openCompare(items) {
     const vids = $$("video", body);
     let soundIdx = -1;
     $("#cmpPlay", body).onclick = () => { vids.forEach((v) => { v.currentTime = 0; v.play(); }); };
-    $("#cmpSound", body).onclick = (e) => { soundIdx = (soundIdx + 2) % (vids.length + 1) - 1; vids.forEach((v, i) => (v.muted = i !== soundIdx)); e.target.textContent = soundIdx < 0 ? "Sound: off" : `Sound: ${items[soundIdx].meta.label}`; };
+    $("#cmpSound", body).onclick = (e) => { soundIdx = (soundIdx + 2) % (vids.length + 1) - 1; vids.forEach((v, i) => (v.muted = i !== soundIdx)); e.target.textContent = soundIdx < 0 ? "Sound: off" : `Sound: ${items[soundIdx].meta.label || items[soundIdx].meta.recipe_id}`; };
     $$("figcaption", body).forEach((c, i) => c.onclick = () => openOutput(items[i], items));
   }, () => { if (S.route === "library") render(); });
 }
@@ -1584,7 +1653,7 @@ function openOutput(start, list) {
         if (a === "copy") { await copyText(prompt); toast("Prompt copied"); }
         if (a === "reuse") { const rec = await api(`/api/outputs/reuse?file=${encodeURIComponent(i.file)}`); applyRecord(rec); closeSheet(); location.hash = "#create"; toast("Loaded into Create"); }
         if (a === "continue") { continueSheet({ file: i.file, source: "output", seconds: (i.meta && i.meta.frames ? i.meta.frames / 24 : null) }); return; }
-        if (a === "ref") { const r = await api("/api/outputs/to-input", { body: { file: i.file } }); F.mode = "r2v"; await addReference({ kind: "video", file: r.file, has_audio: true }); saveForm(); closeSheet(); location.hash = "#create"; toast("Added as a reference"); }
+        if (a === "ref") { const r = await api("/api/outputs/to-input", { body: { file: i.file } }); F.mode = "r2v"; const ok = await addReference({ kind: "video", file: r.file }); saveForm(); closeSheet(); location.hash = "#create"; if (ok) toast("Added as a reference"); }
         if (a === "group") groupPicker(i, () => openOutput(i, list));
         if (a === "del") {
           if (!confirm("Delete this video? This can't be undone.")) return;
@@ -1642,14 +1711,15 @@ function applyRecord(rec) {
   F.adv = {};
   Object.entries(rec.overrides || {}).forEach(([k, v]) => { F.adv[k] = k === "extend" ? (v && v !== "off" ? "on" : "off") : v; });
   if (rec.seed) { F.seed = String(rec.seed); F.lockSeed = true; }
+  else { F.seed = ""; F.lockSeed = false; }
   const known = S.loras ? S.loras.items : [];
   F.loras = [];
   for (const l of rec.loras || []) {
-    const k = known.find((x) => x.key === String(l.key) || x.filename === l.file);
+    const k = known.find((x) => x.key === String(l.key) || (l.file && (x.filename === l.file || (x.files || []).some((f) => f.name === l.file))));
     const key = k ? k.key : String(l.key || l.file);
     let e = F.loras.find((x) => x.key === key);
-    if (!e) { e = { key, file: k ? undefined : l.file, nickname: (k && k.nickname) || l.nickname || l.file || l.key, strength: Number(l.strength ?? 1), families: k ? k.families : undefined, active: k ? k.active : undefined, parts: {} }; F.loras.push(e); }
-    if (k) { e.parts[l.file] = Number(l.strength ?? 1); if (l.role !== "helper") e.strength = Number(l.strength ?? 1); }
+    if (!e) { e = { key, file: k ? undefined : l.file, nickname: (k && k.nickname) || l.nickname || l.file || l.key, strength: Number(l.strength ?? 1), families: k ? k.families : undefined, active: k ? k.active : undefined, parts: { ...(l.parts || {}) } }; F.loras.push(e); }
+    if (k && l.file) { e.parts[l.file] = Number(l.strength ?? 1); if (l.role !== "helper") e.strength = Number(l.strength ?? 1); }
   }
   saveForm();
 }
@@ -1683,11 +1753,9 @@ function groupsSheet() {
 
 // ------------------------------------------------------------------ REFERENCES
 
-VIEWS.refs = async function () {
+function drawRefs() {
   const v = $("#view");
-  if (!S.assets) v.innerHTML = `<div class="page"><div class="page-head"><h1>References</h1></div><div class="empty">Loading…</div></div>`;
-  try { await Promise.all([loadAssets(true), loadSubjects(true)]); } catch (e) { fail(e); return; }
-  if (S.route !== "refs") return;
+  if (!S.assets || S.route !== "refs") return;
   const kindF = S.refKind || "all";
   const list = S.assets.filter((a) => kindF === "all" || a.kind === kindF);
   v.innerHTML = `<div class="page">
@@ -1703,9 +1771,15 @@ VIEWS.refs = async function () {
   $("#up").onclick = async () => { try { await upload(await pickFiles("image/*,video/*,audio/*")); toast("Uploaded"); render(); } catch (e) { fail(e); } };
   $("#subjNew").onclick = () => subjectEditor({ name: "", kind: "character", description: "", refs: [], variants: [] });
   $$("[data-subj]").forEach((b) => b.onclick = () => subjectEditor(JSON.parse(JSON.stringify(S.subjects.find((x) => x.id === b.dataset.subj)))));
-  $$("[data-k]").forEach((b) => b.onclick = () => { S.refKind = b.dataset.k; render(); });
+  $$("[data-k]").forEach((b) => b.onclick = () => { S.refKind = b.dataset.k; drawRefs(); });
   $$("[data-kit]").forEach((b) => b.onclick = () => kitSheet(S.kits.find((k) => k.id === b.dataset.kit)));
   $$(".asset").forEach((el) => el.onclick = () => assetSheet(S.assets.find((a) => a.file === el.dataset.file)));
+}
+VIEWS.refs = async function () {
+  const v = $("#view");
+  if (!S.assets) v.innerHTML = `<div class="page"><div class="page-head"><h1>References</h1></div><div class="empty">Loading…</div></div>`;
+  try { await Promise.all([loadAssets(true), loadSubjects(true)]); } catch (e) { fail(e); return; }
+  drawRefs();
 };
 function kitSheet(k) {
   openSheet(k.name, `
@@ -1717,7 +1791,7 @@ function kitSheet(k) {
     </div>`, (body) => {
     $("#kUse", body).onclick = () => { F.mode = "r2v"; F.refs = k.refs.map((r) => ({ ...r })); F.subjects = []; F.swapNote = null; saveForm(); closeSheet(); location.hash = "#create"; };
     $("#kRen", body).onclick = () => saveKitSheet(k.refs, k);
-    $("#kDel", body).onclick = async () => { if (!confirm(`Delete kit "${k.name}"? Its files stay.`)) return; await api(`/api/kits/${k.id}`, { method: "DELETE" }).catch(fail); closeSheet(); render(); };
+    $("#kDel", body).onclick = async () => { if (!confirm(`Delete kit "${k.name}"? Its files stay.`)) return; await api(`/api/kits/${encodeURIComponent(k.id)}`, { method: "DELETE" }).catch(fail); closeSheet(); render(); };
   });
 }
 function assetSheet(a) {
@@ -1761,7 +1835,7 @@ VIEWS.more = function () {
       <a href="#more/system">${ICON.cpu}<div class="grow"><h3>System</h3><div class="sub">${mem ? `RAM ${mem.used_gb} of ${mem.limit_gb} GB` : "Memory, downloads, services"}</div></div>${ICON.chev}</a>
       <button class="item" id="spBtn">${ICON.text}<div class="grow"><h3>Auto prompt instructions</h3><div class="sub">The system prompts behind Auto and Tweak</div></div>${ICON.chev}</button>
       <button class="item" id="logBtn">${ICON.log}<div class="grow"><h3>Logs</h3><div class="sub">ComfyUI, Studio, downloads</div></div>${ICON.chev}</button>
-      <a href="${location.origin.replace(/-7860\./, "-8188.")}" target="_blank" rel="noopener">${ICON.globe}<div class="grow"><h3>Open ComfyUI</h3><div class="sub">The full node editor, on port 8188</div></div>${ICON.chev}</a>
+      <a href="${location.origin.replace(/-7860\./, "-8188.").replace(/:7860$/, ":8188")}" target="_blank" rel="noopener">${ICON.globe}<div class="grow"><h3>Open ComfyUI</h3><div class="sub">The full node editor, on port 8188</div></div>${ICON.chev}</a>
     </div>
     <p class="note faint" style="margin-top:18px">MMH3 Studio ${esc(S.boot.version)}</p>
   </div>`;
@@ -1836,7 +1910,7 @@ function ckRow(c) {
   return `<div><div class="grow"><h3>${esc(c.label)}</h3><div class="sub">${sub}</div>${bar}</div>${right}</div>`;
 }
 function bindCkRows() {
-  $$("[data-rmck]").forEach((b) => b.onclick = async () => { if (!confirm("Remove this base model? Delete its file too?")) return; await api(`/api/checkpoints/${b.dataset.rmck}?file=1`, { method: "DELETE" }).catch(fail); S.boot = await api("/api/boot"); viewLoras(); });
+  $$("[data-rmck]").forEach((b) => b.onclick = async () => { if (!confirm("Remove this base model? Delete its file too?")) return; await api(`/api/checkpoints/${encodeURIComponent(b.dataset.rmck)}?file=1`, { method: "DELETE" }).catch(fail); S.boot = await api("/api/boot"); viewLoras(); });
   $$("[data-ckstop]").forEach((b) => b.onclick = async () => {
     b.disabled = true;
     try { await api(`/api/checkpoints/${encodeURIComponent(b.dataset.ckstop)}/cancel`, { body: {} }); toast("Download stopped"); watchLoraDownloads(true); }
@@ -1895,9 +1969,11 @@ async function getLora(key) {
 let loraWatch = null;
 function watchLoraDownloads(soon = false) {
   clearTimeout(loraWatch);
+  loraWatch = null;
+  if (document.hidden || authRequired) return;
   if (!soon && !(S.loras && S.loras.busy)) return;
   loraWatch = setTimeout(async () => {
-    if (!location.hash.startsWith("#more/loras")) return;
+    if (document.hidden || authRequired || !location.hash.startsWith("#more/loras")) return;
     try { await loadLoras(true); } catch { return; }
     if (!location.hash.startsWith("#more/loras") || !$("#loraLists")) return;
     drawLoraLists();
@@ -1968,12 +2044,11 @@ function addByLinkSheet() {
   const st = { text: "", kind: "auto", check: localStorage.getItem("mmh3.linkCheck") !== "0", found: null, picks: new Set(), busy: false, error: "", name: "" };
   const kindOf = () => (st.kind === "auto" ? (st.found ? st.found.kind : null) : st.kind);
   const draw = (body) => {
+    const out = $("#lnkBody", body); if (!out) return;
     const f = st.found; const kind = kindOf();
     const usable = f ? f.files.filter((x) => !x.unsupported) : [];
     const keyOf = (x) => (x.id != null ? x.id : x.url);
-    body.innerHTML = `
-      <label class="field" for="lnk">Link or id</label>
-      <textarea id="lnk" rows="2" placeholder="CivitAI model page, download link or version id · AIR (urn:air:…) · Hugging Face file or repo link (or owner/repo) · direct link to a .safetensors file" style="min-height:64px">${esc(st.text)}</textarea>
+    out.innerHTML = `
       <div class="row" style="margin-top:10px;flex-wrap:wrap;gap:8px">
         <div class="seg" style="flex:none">${[["auto", "Auto"], ["lora", "LoRA"], ["checkpoint", "Base model"]].map(([k, n]) => `<button data-lk="${k}" class="${st.kind === k ? "on" : ""}">${n}</button>`).join("")}</div>
         <span class="grow"></span>
@@ -1998,18 +2073,17 @@ function addByLinkSheet() {
         ${f ? `<button class="btn" id="lagain">Look up again</button>` : ""}
         <button class="btn primary" id="lgo" ${st.busy ? "disabled" : ""}>${st.busy ? "Working…" : !st.check || f ? `${ICON.down} Install${f && usable.length && kind === "lora" && st.picks.size > 1 ? ` ${st.picks.size} files` : ""}` : "Find"}</button>
       </div>`;
-    const ta = $("#lnk", body); ta.oninput = () => { st.text = ta.value; if (st.found) { st.found = null; st.error = ""; draw(body); $("#lnk", body).focus(); } };
-    $$("[data-lk]", body).forEach((b) => b.onclick = () => { st.kind = b.dataset.lk; if (kindOf() === "checkpoint" && st.picks.size > 1) st.picks = new Set([...st.picks].slice(0, 1)); draw(body); });
-    $("#lchk", body).onchange = (e) => { st.check = e.target.checked; try { localStorage.setItem("mmh3.linkCheck", st.check ? "1" : "0"); } catch {} st.found = null; draw(body); };
-    const nm = $("#lname", body); if (nm) nm.oninput = () => { st.name = nm.value; };
-    $$("[data-lpick]", body).forEach((el) => el.onchange = () => {
+    $$("[data-lk]", out).forEach((b) => b.onclick = () => { st.kind = b.dataset.lk; if (kindOf() === "checkpoint" && st.picks.size > 1) st.picks = new Set([...st.picks].slice(0, 1)); draw(body); });
+    $("#lchk", out).onchange = (e) => { st.check = e.target.checked; try { localStorage.setItem("mmh3.linkCheck", st.check ? "1" : "0"); } catch {} st.found = null; draw(body); };
+    const nm = $("#lname", out); if (nm) nm.oninput = () => { st.name = nm.value; };
+    $$("[data-lpick]", out).forEach((el) => el.onchange = () => {
       const x = f.files[+el.dataset.lpick]; const k = keyOf(x);
       if (kindOf() === "checkpoint") st.picks = new Set([k]); else if (el.checked) st.picks.add(k); else st.picks.delete(k);
       draw(body);
     });
-    const lv = $("#lver", body); if (lv) lv.onchange = () => { st.text = `v:${lv.value}`; find(body); };
-    const again = $("#lagain", body); if (again) again.onclick = () => find(body);
-    $("#lgo", body).onclick = () => (st.check && !f ? find(body) : install(body));
+    const lv = $("#lver", out); if (lv) lv.onchange = () => { st.text = `v:${lv.value}`; const ta = $("#lnk", body); if (ta) ta.value = st.text; find(body); };
+    const again = $("#lagain", out); if (again) again.onclick = () => find(body);
+    $("#lgo", out).onclick = () => (st.check && !f ? find(body) : install(body));
   };
   const find = async (body) => {
     if (!st.text.trim()) { st.error = "Paste a link or an id first"; return draw(body); }
@@ -2036,7 +2110,14 @@ function addByLinkSheet() {
       closeSheet(); S.boot = await api("/api/boot"); if (location.hash.startsWith("#more/loras")) viewLoras();
     } catch (e) { st.error = e.message; st.busy = false; draw(body); }
   };
-  openSheet("Add by link or id", "", (body) => draw(body));
+  openSheet("Add by link or id", `
+    <label class="field" for="lnk">Link or id</label>
+    <textarea id="lnk" rows="2" placeholder="CivitAI model page, download link or version id · AIR (urn:air:…) · Hugging Face file or repo link (or owner/repo) · direct link to a .safetensors file" style="min-height:64px"></textarea>
+    <div id="lnkBody"></div>`, (body) => {
+    const ta = $("#lnk", body);
+    ta.oninput = () => { st.text = ta.value; if (st.found) { st.found = null; st.error = ""; draw(body); } };
+    draw(body);
+  });
 }
 
 // CivitAI browser
@@ -2372,7 +2453,7 @@ async function viewSystem() {
       if (a === "free") await api("/api/system/free", { body: { unload: b.dataset.unload === "1" } });
       if (a === "restart-comfy") { if (!confirm("Restart ComfyUI? A running render will be lost.")) return; await api("/api/system/restart-comfy", { body: {} }); samplerLists = null; }
       if (a === "provision") await api("/api/system/provision", { body: { groups: ["core"] } });
-      toast("Done"); setTimeout(viewSystem, 1500);
+      toast("Done"); setTimeout(() => { if (location.hash.startsWith("#more/system")) viewSystem(); }, 1500);
     } catch (e) { fail(e); }
   });
   bindGateSkip(v);
@@ -2424,10 +2505,20 @@ function logsSheet(name) {
 // ------------------------------------------------------------------ live state polling
 
 let pollTimer = null;
+let pollInFlight = false;
+let pollQueued = false;
+let authRequired = false;
 let lastRunningId = null;
-function pollSoon() { clearTimeout(pollTimer); pollTimer = setTimeout(poll, 150); }
-async function poll() {
+function pollSoon() {
+  if (authRequired) return;
+  if (pollInFlight) { pollQueued = true; return; }
   clearTimeout(pollTimer);
+  pollTimer = setTimeout(poll, 150);
+}
+async function poll() {
+  if (authRequired || pollInFlight) return;
+  clearTimeout(pollTimer); pollTimer = null;
+  pollInFlight = true;
   try {
     const L = await api("/api/state");
     const prev = S.live; S.live = L;
@@ -2442,12 +2533,29 @@ async function poll() {
     if (S.route === "queue") VIEWS.queue();
     const sig = (x) => JSON.stringify([x.families, x.gate && x.gate.state]);
     const changed = prev ? sig(prev) !== sig(L) : !!(L.gate && L.gate.state !== "open");  // first poll: show the volume check
-    if (S.route === "create" && changed && !document.activeElement.matches("textarea,input")) render();
+    const editing = document.activeElement && document.activeElement.matches("textarea,input,select");
+    if (S.route === "create" && changed && !editing) render();
   } catch { $("#conn").classList.remove("on"); }
-  const busy = S.live && S.live.pending.length;
-  pollTimer = setTimeout(poll, document.hidden ? 8000 : busy ? 1500 : 4000);
+  finally {
+    pollInFlight = false;
+    if (!authRequired) {
+      if (pollQueued) { pollQueued = false; pollSoon(); }
+      else if (!document.hidden) {
+        const busy = S.live && S.live.pending.length;
+        pollTimer = setTimeout(poll, busy ? 1500 : 4000);
+      }
+    }
+  }
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) pollSoon(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    clearTimeout(pollTimer); pollTimer = null;
+    clearTimeout(loraWatch); loraWatch = null;
+  } else if (!authRequired) {
+    pollSoon();
+    if (location.hash.startsWith("#more/loras")) watchLoraDownloads(true);
+  }
+});
 
 function updateChrome(L) {
   $("#conn").classList.toggle("on", !!L.comfy);
@@ -2470,6 +2578,10 @@ function updateChrome(L) {
 // ------------------------------------------------------------------ boot
 
 function showLogin() {
+  if (authRequired) return;
+  authRequired = true;
+  clearTimeout(pollTimer); pollTimer = null;
+  clearTimeout(loraWatch); loraWatch = null;
   $("#view").innerHTML = `<div class="login"><h1>MMH3 Studio</h1><p class="muted">Enter the Studio password set on the pod.</p>
     <form id="lf" class="stack"><input type="password" id="pw" autocomplete="current-password" placeholder="Password"><button class="btn primary" style="width:100%">Open Studio</button></form></div>`;
   $("#tabs").hidden = true;

@@ -75,7 +75,7 @@ def main() -> None:
         shutil.rmtree(ws)
     import yaml
 
-    models = yaml.safe_load((ROOT / "config/models.yaml").read_text())["models"]
+    models = yaml.safe_load((ROOT / "config/models.yaml").read_text(encoding="utf-8"))["models"]
     for mid, e in models.items():
         if mid in a.missing or e.get("group", "core") != "core":
             continue
@@ -87,8 +87,8 @@ def main() -> None:
 
     cfg = ws / "mmh3/config"
     cfg.mkdir(parents=True)
-    (cfg / "loras.yaml").write_text(DEV_LORAS)  # a small catalog for the LoRA files above
-    (cfg / "settings.yaml").write_text(yaml.safe_dump({"ports": {"comfy": a.comfy_port}}))
+    (cfg / "loras.yaml").write_text(DEV_LORAS, encoding="utf-8")  # a small catalog for the LoRA files above
+    (cfg / "settings.yaml").write_text(yaml.safe_dump({"ports": {"comfy": a.comfy_port}}), encoding="utf-8")
 
     out = ws / "ComfyUI/output/MMH3"
     out.mkdir(parents=True)
@@ -110,10 +110,10 @@ def main() -> None:
         }
     data = ws / "mmh3/data"
     data.mkdir(parents=True)
-    (data / "output_meta.json").write_text(json.dumps(legacy_meta))
+    (data / "output_meta.json").write_text(json.dumps(legacy_meta), encoding="utf-8")
     (data / "output_library.json").write_text(json.dumps({
         "groups": ["Keepers", "Tests"],
-        "videos": {"MMH3/T2V_00001-audio.mp4": {"group": "Keepers", "tags": ["night"], "favorite": True}}}))
+        "videos": {"MMH3/T2V_00001-audio.mp4": {"group": "Keepers", "tags": ["night"], "favorite": True}}}), encoding="utf-8")
 
     inp = ws / "ComfyUI/input/mmh3/2026-09"
     inp.mkdir(parents=True)
@@ -127,7 +127,7 @@ def main() -> None:
        "sine=frequency=440:duration=3", "-pix_fmt", "yuv420p", "-shortest", str(inp / "camera_move.mp4"))
     ff("-f", "lavfi", "-i", "testsrc2=size=480x270:rate=24:duration=3", "-pix_fmt", "yuv420p", str(inp / "silent_clip.mp4"))
     ff("-f", "lavfi", "-i", "sine=frequency=180:duration=3", str(inp / "voice.wav"))
-    (data / "assets.json").write_text(json.dumps({"mmh3/2026-09/portrait_1.png": {"nickname": "Maya front"}}))
+    (data / "assets.json").write_text(json.dumps({"mmh3/2026-09/portrait_1.png": {"nickname": "Maya front"}}), encoding="utf-8")
     print(f"workspace ready at {ws}")
 
 

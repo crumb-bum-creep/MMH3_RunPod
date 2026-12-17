@@ -101,12 +101,14 @@ class Service:
         self.logname = logname or f"{name}.log"
         self.proc: subprocess.Popen | None = None
         self.restarts = 0
+        self.consecutive_crashes = 0
         self.started = 0.0
 
     def start(self) -> None:
         log.info("starting %s: %s", self.name, " ".join(self.argv))
-        self.proc = subprocess.Popen(self.argv, cwd=self.cwd, env=self.env, stdout=_logfile(self.logname),
-                                     stderr=subprocess.STDOUT, start_new_session=True)
+        with _logfile(self.logname) as out:
+            self.proc = subprocess.Popen(self.argv, cwd=self.cwd, env=self.env, stdout=out,
+                                         stderr=subprocess.STDOUT, start_new_session=True)
         self.started = time.time()
 
     def alive(self) -> bool:
@@ -131,6 +133,15 @@ class Service:
 
 
 def main() -> None:
+    stopping = False
+
+    def on_signal(signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
     paths.ensure_dirs()
     # Before anything can download: if the volume is still being copied in (a RunPod
     # migration), downloads wait for it. Catalog seeding moved behind the same gate.
@@ -164,27 +175,30 @@ def main() -> None:
             log.warning("jupyter not started: %s", exc)
             jupyter = None
 
-    sage = sage_ok(settings.get("comfy") or {})
+    sage = False if stopping else sage_ok(settings.get("comfy") or {})
     comfy = Service("comfy", comfy_args(settings, sage), env=comfy_env, cwd=paths.COMFY_CODE, logname="comfyui.log")
-    comfy.start()
+    if not stopping:
+        comfy.start()
 
-    stopping = False
+    last_snapshot: dict[str, Any] | None = None
+    last_written = 0.0
 
-    def on_signal(signum, _frame):
-        nonlocal stopping
-        stopping = True
-
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGINT, on_signal)
-
-    def write_state() -> None:
-        util.write_json(SERVICES_FILE, {
+    def write_state(force: bool = False) -> None:
+        nonlocal last_snapshot, last_written
+        snap = {
             "comfy": comfy.status(), "studio": studio.status(),
             "jupyter": jupyter.status() if jupyter else None,
-            "provisioner": provisioner.status(), "sage": sage, "updated_at": time.time(),
-        })
+            "provisioner": provisioner.status(), "sage": sage,
+        }
+        now = time.time()
+        if not force and snap == last_snapshot and now - last_written < 30.0:
+            return
+        last_snapshot = snap
+        last_written = now
+        util.write_json(SERVICES_FILE, {**snap, "updated_at": now})
 
-    backoff = {"comfy": 0.0, "studio": 0.0}
+    supervised = [comfy, studio, *([jupyter] if jupyter else [])]
+    backoff = {svc.name: 0.0 for svc in supervised}
     while not stopping:
         write_state()
         if RESTART_REQUEST.exists():
@@ -193,16 +207,22 @@ def main() -> None:
             comfy.stop()
             comfy.argv = comfy_args(util.settings(), sage)
             comfy.restarts += 1
+            comfy.consecutive_crashes = 0
             comfy.start()
-        for svc in (comfy, studio):
+            write_state(force=True)
+        for svc in supervised:
             if not svc.alive() and time.time() >= backoff[svc.name]:
                 code = svc.proc.returncode if svc.proc else None
                 log.warning("%s exited (code %s); restarting", svc.name, code)
+                if svc.started and time.time() - svc.started > 300.0:
+                    svc.consecutive_crashes = 0
                 svc.restarts += 1
-                backoff[svc.name] = time.time() + min(60, 5 * svc.restarts)
+                svc.consecutive_crashes += 1
+                backoff[svc.name] = time.time() + min(60, 5 * svc.consecutive_crashes)
                 if svc is comfy:
                     comfy.argv = comfy_args(util.settings(), sage)
                 svc.start()
+                write_state(force=True)
         time.sleep(2)
 
     log.info("shutting down")

@@ -108,11 +108,14 @@ def save_system_prompt(name: str, text: str) -> None:
 def _image_part(path: Path, max_edge: int = 1536) -> dict[str, Any]:
     from PIL import Image, ImageOps
 
-    with Image.open(path) as im:
-        im = ImageOps.exif_transpose(im).convert("RGB")
-        im.thumbnail((max_edge, max_edge))
-        buf = io.BytesIO()
-        im.save(buf, "JPEG", quality=90)
+    try:
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im.thumbnail((max_edge, max_edge))
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=90)
+    except OSError as exc:
+        raise PromptError(f"could not read image '{path.name}': {exc}") from None
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
 
@@ -271,7 +274,7 @@ async def write(job: dict[str, Any]) -> str:
         content: list[dict[str, Any]] = [{"type": "text", "text": f"USER DIRECTION:\n{idea}\n\n{format_block(job)}"}]
         for label, rel in _keyframe_images(job):
             content.append({"type": "text", "text": label})
-            content.append(_image_part(paths.INPUT / rel))
+            content.append(await asyncio.to_thread(_image_part, paths.INPUT / rel))
         messages = [{"role": "system", "content": _system_prompt_for(job, prompts)},
                     {"role": "user", "content": content}]
         return align_keyframes(job, await _openrouter(messages, cfg, key))
@@ -306,13 +309,13 @@ async def refine(job: dict[str, Any], prompt: str, request: str) -> str:
     if job["mode"] == "i2v":
         for label, rel in _keyframe_images(job):
             content.append({"type": "text", "text": label})
-            content.append(_image_part(paths.INPUT / rel))
+            content.append(await asyncio.to_thread(_image_part, paths.INPUT / rel))
     elif job["mode"] == "r2v":
         refs = job.get("refs") or []
         for tag, ref in zip(graph.reference_tags(refs), refs):
             if ref.get("kind") == "image":
                 content.append({"type": "text", "text": f"image_reference {tag} - the next image:"})
-                content.append(_image_part(paths.INPUT / ref["file"]))
+                content.append(await asyncio.to_thread(_image_part, paths.INPUT / ref["file"]))
             else:
                 content.append({"type": "text", "text": f"{tag}: a {ref.get('kind')} reference (not attached here)"})
     messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
@@ -328,7 +331,7 @@ async def _refpack_prompt(job: dict[str, Any], system_prompt: str, cfg: dict[str
         "system_prompt": system_prompt,
         "model": cfg.get("model") or "google/gemini-3-flash-preview",
         "reasoning_effort": cfg.get("reasoning_effort") or "medium",
-        "width": width, "height": height, "length_seconds": float(job.get("duration", 5)),
+        "width": width, "height": height, "length_seconds": round(clip_seconds(job), 2),
     }
     env = dict(os.environ, OPENROUTER_API_KEY=key, PYTHONPATH=f"{REFPACK_DIR}:{paths.IMAGE_ROOT}")
     proc = await asyncio.create_subprocess_exec(
@@ -340,6 +343,7 @@ async def _refpack_prompt(job: dict[str, Any], system_prompt: str, cfg: dict[str
                                           timeout=float(cfg.get("timeout_seconds", 150)) + 60)
     except asyncio.TimeoutError:
         proc.kill()
+        await proc.wait()
         raise PromptError("the reference prompt writer timed out") from None
     try:
         result = json.loads(out.decode() or "{}")

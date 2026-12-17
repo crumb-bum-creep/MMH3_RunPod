@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import requests
 
@@ -95,7 +95,7 @@ def parse(text: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------- lookup
 
 def _hf_url(src: dict[str, Any], path: str) -> str:
-    return f"https://huggingface.co/{src['repo']}/resolve/{src.get('revision') or 'main'}/{path}"
+    return f"https://huggingface.co/{src['repo']}/resolve/{quote(str(src.get('revision') or 'main'), safe='/')}/{quote(path, safe='/')}"
 
 
 def _guess_kind(name: str, size: int | None) -> str:
@@ -218,9 +218,16 @@ def _lookup_hf(src: dict[str, Any]) -> dict[str, Any]:
         return {"source": "hf", "title": name, "subtitle": src["repo"],
                 "kind": src.get("kind") or _guess_kind(src["path"], info["size"]), "kind_known": False,
                 "files": files, "repo": src["repo"]}
-    api = f"https://huggingface.co/api/models/{src['repo']}/tree/{src.get('revision') or 'main'}"
+    repo = src["repo"]
+    if repo.startswith("datasets/"):
+        api_base = f"https://huggingface.co/api/datasets/{repo[len('datasets/'):]}"
+    elif repo.startswith("spaces/"):
+        api_base = f"https://huggingface.co/api/spaces/{repo[len('spaces/'):]}"
+    else:
+        api_base = f"https://huggingface.co/api/models/{repo}"
+    api = f"{api_base}/tree/{quote(str(src.get('revision') or 'main'), safe='/')}"
     if src.get("folder"):
-        api += "/" + src["folder"].strip("/")
+        api += "/" + quote(src["folder"].strip("/"), safe="/")
     try:
         r = requests.get(api, params={"recursive": "true"}, headers=_headers("https://huggingface.co/"), timeout=30)
     except requests.RequestException as exc:
@@ -231,7 +238,14 @@ def _lookup_hf(src: dict[str, Any]) -> dict[str, Any]:
         raise SourceError(f"Hugging Face has no repo called {src['repo']}")
     if r.status_code >= 400:
         raise SourceError(f"Hugging Face answered HTTP {r.status_code}")
-    entries = [e for e in r.json() if e.get("type") == "file" and str(e.get("path", "")).lower().endswith(".safetensors")]
+    try:
+        tree = r.json()
+    except ValueError:
+        raise SourceError(f"Hugging Face returned an unreadable response (HTTP {r.status_code})") from None
+    if not isinstance(tree, list):
+        raise SourceError("Hugging Face returned an unexpected repo listing")
+    entries = [e for e in tree if isinstance(e, dict) and e.get("type") == "file"
+               and str(e.get("path", "")).lower().endswith(".safetensors")]
     if not entries:
         raise SourceError("That repo has no .safetensors files")
     files = _file_rows([{"name": e["path"].split("/")[-1], "path": e["path"], "url": _hf_url(src, e["path"]),
@@ -258,13 +272,18 @@ def install(found: dict[str, Any], kind: str, picks: list[Any] | None = None,
         bad = next((f for f in found.get("files") or [] if f.get("unsupported")), None)
         raise SourceError(f"{bad['name']}: {bad['unsupported']}" if bad else "There's no model file to install")
     if picks:
-        chosen = [f for f in files if f.get("id") in picks or f.get("url") in picks]
+        valid_picks = [p for p in picks if p is not None]
+        chosen = [f for f in files if (f.get("id") is not None and f.get("id") in valid_picks)
+                  or (f.get("url") is not None and f.get("url") in valid_picks)]
     else:
         chosen = [f for f in files if f.get("suggested")] or files[:1]
     if not chosen:
         raise SourceError("Pick at least one file")
-    if found["source"] == "civitai":
-        vid = int(found["version_id"])
+    if found.get("source") == "civitai":
+        try:
+            vid = int(found["version_id"])
+        except (KeyError, TypeError, ValueError):
+            raise SourceError("missing CivitAI version id") from None
         if kind == "checkpoint":
             label = name or f"{found.get('title')} · {(found.get('subtitle') or '').split(' · ')[0]}".strip(" ·")
             return {"kind": kind, "item": loras.add_checkpoint(vid, chosen[0]["id"], label)}

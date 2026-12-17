@@ -17,6 +17,7 @@ import re
 import threading
 import time
 from typing import Any
+from urllib.parse import urlencode
 
 import requests
 
@@ -60,9 +61,20 @@ def _headers(auth: bool = True) -> dict[str, str]:
     return h
 
 
+_tls = threading.local()
+
+
+def _session() -> requests.Session:
+    sess = getattr(_tls, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _tls.session = sess
+    return sess
+
+
 def _get(path: str, params: Any = None, auth: bool = True, timeout: float = 30) -> Any:
     try:
-        r = requests.get(base_url() + path, params=params, headers=_headers(auth), timeout=timeout)
+        r = _session().get(base_url() + path, params=params, headers=_headers(auth), timeout=timeout)
     except requests.Timeout:
         raise CivitaiError(f"{base_url()} timed out. Try again in a moment.") from None
     except requests.RequestException as exc:
@@ -194,8 +206,9 @@ def _types(kind: str) -> list[str]:
     return [TYPES[kind]] if kind in TYPES else list(TYPES.values())
 
 
-_index: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
+_index: dict[tuple[str, str, str], tuple[float, list[dict[str, Any]]]] = {}
 _index_lock = threading.Lock()
+_key_locks: dict[tuple[str, str, str], threading.Lock] = {}
 
 
 def _fetch_all(params: list[tuple[str, Any]], max_pages: int = 40) -> list[dict[str, Any]]:
@@ -211,8 +224,10 @@ def _fetch_all(params: list[tuple[str, Any]], max_pages: int = 40) -> list[dict[
 
 def _listing(kind: str, bookmarks: bool) -> list[dict[str, Any]]:
     """Every MiniMax H3 model of this kind (or every bookmark), newest first, cached a while."""
-    key = (kind, "bookmarks" if bookmarks else "h3")
+    key = (base_url(), kind, "bookmarks" if bookmarks else "h3")
     with _index_lock:
+        lock = _key_locks.setdefault(key, threading.Lock())
+    with lock:
         hit = _index.get(key)
         if hit and time.time() - hit[0] < INDEX_TTL:
             return hit[1]
@@ -348,5 +363,5 @@ def download_url(version_id: int, file_id: int | None) -> str:
     if token():
         params["token"] = token()
     if params:
-        url += "?" + "&".join(f"{k}={v}" for k, v in params.items())
+        url += "?" + urlencode(params)
     return url

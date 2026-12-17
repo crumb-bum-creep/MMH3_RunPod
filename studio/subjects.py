@@ -239,7 +239,10 @@ def direction_block(slots: Any, refs: list[dict[str, Any]]) -> str:
     resolved = _resolved_for(slots, refs)
     if not resolved:
         return ""
-    lines = all_lines(slots, refs)
+    tags = graph.reference_tags(refs)
+    lines: list[str] = []
+    for n, subj in resolved:
+        lines += definition_lines(subj, n, refs, tags)
     top = max(n for n, _ in resolved)
     speakers = ", ".join(f"<Subject {n}> speaks as (S{n})" for n, s in resolved if s["kind"] == "character")
     return (

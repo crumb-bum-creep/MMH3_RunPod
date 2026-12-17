@@ -87,7 +87,11 @@ def post(url: str, body: dict) -> tuple[int, dict]:
         with urllib.request.urlopen(req, timeout=30) as r:
             return r.status, json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
+        raw = e.read() or b"{}"
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, {"error": raw.decode("utf-8", errors="replace")}
 
 
 def main() -> int:

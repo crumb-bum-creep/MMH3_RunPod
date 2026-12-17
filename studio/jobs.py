@@ -14,9 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
+import os
 import random
 import re
+import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -29,6 +33,7 @@ log = logging.getLogger("jobs")
 JOBS_FILE = paths.DATA / "jobs.json"
 RESTART_REQUEST = paths.STATE / "restart_comfy.request"
 KEEP_FINISHED = 300
+KEEP_PREVIEWS = 5
 ACTIVE = ("drafting", "waiting", "unloading", "running")
 PENDING = ("queued",) + ACTIVE
 
@@ -71,6 +76,9 @@ class Runner:
         self._titles: dict[str, dict[str, tuple[str, str]]] = {}
         self._drafting: set[str] = set()
         self._dirty = False
+        self._save_lock = threading.Lock()
+        self._save_seq = 0
+        self._written_seq = 0
         self._last_idle_free = 0.0
         self._last_finished = 0.0
         self._last_created = 0.0
@@ -93,17 +101,56 @@ class Runner:
     async def stop(self) -> None:
         for t in self._tasks:
             t.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
         self._save()
 
-    def _save(self) -> None:
+    def _prune_previews(self) -> None:
+        if len(self.previews) <= KEEP_PREVIEWS:
+            return
+        running = {j["id"] for j in self.jobs.values() if j.get("status") == "running"}
+        order = sorted(
+            [jid for jid in self.previews if jid not in running],
+            key=lambda jid: (self.jobs.get(jid) or {}).get("updated") or 0.0,
+        )
+        while len(self.previews) > KEEP_PREVIEWS and order:
+            self.previews.pop(order.pop(0), None)
+
+    def _serialize(self) -> tuple[int, str]:
         jobs = sorted(self.jobs.values(), key=lambda j: j["created"])
         finished = [j for j in jobs if j["status"] not in PENDING]
         drop = {j["id"] for j in finished[:-KEEP_FINISHED]} if len(finished) > KEEP_FINISHED else set()
         for jid in drop:
             self.jobs.pop(jid, None)
             self.previews.pop(jid, None)
-        util.write_json(JOBS_FILE, {"paused": self.paused, "jobs": [j for j in jobs if j["id"] not in drop]})
+        self._prune_previews()
         self._dirty = False
+        self._save_seq += 1
+        payload = json.dumps({"paused": self.paused, "jobs": [j for j in jobs if j["id"] not in drop]},
+                             separators=(",", ":"))
+        return self._save_seq, payload
+
+    def _write_serialized(self, seq: int, payload: str) -> None:
+        with self._save_lock:
+            if seq < self._written_seq:
+                return
+            JOBS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=JOBS_FILE.name, suffix=".tmp", dir=JOBS_FILE.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                os.replace(tmp, JOBS_FILE)
+                self._written_seq = seq
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+
+    def _save(self) -> None:
+        seq, payload = self._serialize()
+        self._write_serialized(seq, payload)
 
     def _touch(self, job: dict[str, Any], **values: Any) -> None:
         job.update(values)
@@ -116,7 +163,8 @@ class Runner:
         while True:
             await asyncio.sleep(2)
             if self._dirty:
-                await asyncio.to_thread(self._save)
+                seq, payload = self._serialize()
+                await asyncio.to_thread(self._write_serialized, seq, payload)
 
     # ------------------------------------------------------------------ public API
 
@@ -133,29 +181,35 @@ class Runner:
         aspect = str(form.get("aspect") or "9:16")
         if aspect not in graph.ASPECTS:
             raise JobError("unknown aspect ratio")
-        mp = min(1.2, max(0.25, float(form.get("megapixels") or 0.7)))
-        duration = min(15.0, max(1.0, float(form.get("duration") or 5)))
+        try:
+            mp = min(1.2, max(0.25, float(form.get("megapixels") or 0.7)))
+            duration = min(15.0, max(1.0, float(form.get("duration") or 5)))
+        except (TypeError, ValueError):
+            raise JobError("megapixels and duration must be numbers") from None
         checkpoint = str(form.get("checkpoint") or "stock")
         if loras.checkpoint_file(checkpoint, family) is None:
             raise JobError("that base checkpoint has no model for this mode")
-        picks = [{"key": str(i.get("key") or i.get("file") or ""), "file": i.get("file"),
-                  "strength": float(i.get("strength", 1.0)), "nickname": i.get("nickname") or "",
-                  "parts": i.get("parts") if isinstance(i.get("parts"), dict) else {}}
-                 for i in form.get("loras") or [] if (i.get("key") or i.get("file"))]
+        try:
+            picks = [{"key": str(i.get("key") or i.get("file") or ""), "file": i.get("file"),
+                      "strength": float(i.get("strength", 1.0)), "nickname": i.get("nickname") or "",
+                      "parts": i.get("parts") if isinstance(i.get("parts"), dict) else {}}
+                     for i in form.get("loras") or [] if isinstance(i, dict) and (i.get("key") or i.get("file"))]
+        except (TypeError, ValueError):
+            raise JobError("LoRA strength must be a number") from None
         lora_list, warnings = loras.resolve_selection(picks, family)
         if warnings:
             raise JobError("; ".join(warnings))
-        start_image = str(form.get("start_image") or "").strip() or None
-        end_image = str(form.get("end_image") or "").strip() or None
-        refs = form.get("refs") or []
+        start_image = (str(form.get("start_image") or "").strip() or None) if mode == "i2v" else None
+        end_image = (str(form.get("end_image") or "").strip() or None) if mode == "i2v" else None
+        refs = (form.get("refs") or []) if mode == "r2v" else []
         if mode == "i2v" and not (start_image or end_image):
             raise JobError("image-to-video needs a start frame, an end frame, or both")
         if mode == "r2v":
             if not refs:
                 raise JobError("add at least one reference")
             graph.references_json(refs)  # raises on bad/too many refs
-        for rel in [start_image, end_image] + [r.get("file") for r in refs]:
-            if rel and not library.safe_rel(paths.INPUT, rel).exists():
+        for rel in [start_image, end_image] + [r.get("file") for r in refs if isinstance(r, dict)]:
+            if rel and not library.safe_rel(paths.INPUT, rel).is_file():
                 raise JobError(f"input file is missing: {rel}")
 
         overrides = form.get("overrides") or {}
@@ -168,9 +222,12 @@ class Runner:
             recipe_ids = [form.get("recipe_id") or None]
         inline = form.get("recipe_inline") if isinstance(form.get("recipe_inline"), dict) and not form.get("compare") else None
         batch = form.get("batch") if isinstance(form.get("batch"), dict) else None
-        count = 1 if form.get("compare") else max(1, min(4, int(form.get("count") or 1)))
-        seed_in = form.get("seed")
-        base_seed = int(seed_in) if seed_in not in (None, "", "random") else new_seed()
+        try:
+            count = 1 if form.get("compare") else max(1, min(4, int(form.get("count") or 1)))
+            seed_in = form.get("seed")
+            base_seed = int(seed_in) if seed_in not in (None, "", "random") else new_seed()
+        except (TypeError, ValueError):
+            raise JobError("count and seed must be whole numbers") from None
         group = uuid.uuid4().hex[:8] if len(recipe_ids) > 1 or count > 1 else None
 
         created = []
@@ -209,7 +266,7 @@ class Runner:
     def cancel(self, job_id: str) -> dict[str, Any]:
         job = self._get(job_id)
         if job["status"] in ("queued", "drafting", "waiting", "unloading"):
-            self._touch(job, status="cancelled", stage="", note="")
+            self._touch(job, status="cancelled", stage="", note="", finished=_now())
         elif job["status"] == "running":
             job["cancel_requested"] = True
             asyncio.create_task(self._interrupt(job))
@@ -349,9 +406,11 @@ class Runner:
             return
 
         # 2. models on disk + ComfyUI up
-        ready, missing = provision.family_ready(job["family"], job["checkpoint"], job["recipe"].get("lora"))
+        ready, missing = await asyncio.to_thread(
+            provision.family_ready, job["family"], job["checkpoint"], job["recipe"].get("lora")
+        )
         if not ready:
-            prog = provision.status()["models"]
+            prog = (await asyncio.to_thread(provision.status))["models"]
             pct = _download_pct([prog[m] for m in missing if m in prog])
             self._touch(job, status="waiting", stage="waiting for models",
                         note=f"Downloading {', '.join(missing)}" + (f" ({pct}%)" if pct is not None else ""))
@@ -379,7 +438,7 @@ class Runner:
                                         "animated_preview": bool((util.settings().get("preview") or {}).get("animated", True))},
                                        files)
         except (JobError, graph.GraphError, recipes.RecipeError, KeyError) as exc:
-            self._touch(job, status="failed", error=str(exc), stage="")
+            self._touch(job, status="failed", error=str(exc), stage="", finished=_now())
             return
 
         # 3. unload the other family's models before switching
@@ -398,7 +457,11 @@ class Runner:
         try:
             pid = await self.comfy.queue_prompt(prompt_graph)
         except ComfyError as exc:
-            self._touch(job, status="failed", error=str(exc), stage="")
+            if job["status"] != "cancelled":
+                self._touch(job, status="failed", error=str(exc), stage="", finished=_now())
+            return
+        if job["status"] == "cancelled":
+            await self._interrupt({"prompt_id": pid})
             return
         self.resident = key
         self.resident_job = {"id": job["id"], "mode": job["mode"], "at": _now()}
@@ -420,10 +483,13 @@ class Runner:
         try:
             text = await prompting.write(job)
         except Exception as exc:
-            self._touch(job, status="failed", error=f"Prompt writer: {exc}", stage="")
+            if job["status"] != "cancelled":
+                self._touch(job, status="failed", error=f"Prompt writer: {exc}", stage="", finished=_now())
             return False
         finally:
             self._drafting.discard(job["id"])
+        if job["status"] == "cancelled":
+            return False
         self._touch(job, prompt=text, stage="")
         for other in self.jobs.values():
             if job.get("group") and other.get("group") == job["group"] and not other.get("prompt"):
@@ -607,12 +673,12 @@ class Runner:
         if audio and (util.settings().get("output") or {}).get("delete_silent_twin", True):
             twin = paths.OUTPUT / re.sub(r"(?i)-audio\.mp4$", ".mp4", chosen)
             try:
-                twin.unlink()
+                await asyncio.to_thread(twin.unlink)
             except OSError:
                 pass
         record = self._record(job, timings, finished)
         try:
-            library.write_sidecar(chosen, record)
+            await asyncio.to_thread(library.write_sidecar, chosen, record)
         except (OSError, library.LibraryError) as exc:
             log.warning("sidecar write failed: %s", exc)
         await asyncio.to_thread(library.refresh_index)
@@ -676,17 +742,20 @@ class Runner:
             if hist and (hist.get("status") or {}).get("status_str") == "success":
                 await self._finalize(job)
             elif hist:
-                self._touch(job, status="failed", error=_history_error(hist), stage="")
+                self._touch(job, status="failed", error=_history_error(hist), stage="", finished=_now())
             else:
                 try:
                     q = await self.comfy.queue_state()
-                    live = any(pid in str(item) for item in (q.get("queue_running") or []) + (q.get("queue_pending") or []))
+                    live = bool(pid) and any(
+                        pid in str(item) for item in (q.get("queue_running") or []) + (q.get("queue_pending") or [])
+                    )
                 except ComfyError:
                     live = False
                 if live:
                     await self._await_completion(job)
                 else:
-                    self._touch(job, status="failed", error="Studio restarted while this job was running", stage="")
+                    self._touch(job, status="failed", error="Studio restarted while this job was running",
+                                stage="", finished=_now())
 
     # ------------------------------------------------------------------ events
 
@@ -704,6 +773,7 @@ class Runner:
                 seq = self.previews.get(job["id"], (0, b"", ""))[0] + 1
                 try:
                     self.previews[job["id"]] = (seq, base64.b64decode(data["image"]), data.get("mime") or "image/jpeg")
+                    self._prune_previews()
                 except ValueError:
                     pass
                 step, total = data.get("step"), data.get("total")

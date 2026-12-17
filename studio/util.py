@@ -59,9 +59,17 @@ def read_yaml(path: Path, default: Any = None) -> Any:
 def write_yaml(path: Path, value: Any) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(yaml.safe_dump(value, sort_keys=False, allow_unicode=True), encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=path.name, suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            yaml.safe_dump(value, f, sort_keys=False, allow_unicode=True)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def deep_merge(base: Any, override: Any) -> Any:
@@ -92,8 +100,21 @@ def save_setting(dotted: str, value: Any) -> None:
     write_yaml(path, user)
 
 
+_IMAGE_YAML_CACHE: dict[Path, tuple[int, Any]] = {}
+
+
 def image_yaml(name: str) -> Any:
-    return read_yaml(paths.IMAGE_CONFIG / name, {}) or {}
+    path = paths.IMAGE_CONFIG / name
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        return {}
+    cached = _IMAGE_YAML_CACHE.get(path)
+    if cached is not None and cached[0] == mtime_ns:
+        return copy.deepcopy(cached[1])
+    data = read_yaml(path, {}) or {}
+    _IMAGE_YAML_CACHE[path] = (mtime_ns, data)
+    return copy.deepcopy(data)
 
 
 def now() -> float:

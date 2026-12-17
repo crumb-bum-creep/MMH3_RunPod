@@ -22,6 +22,7 @@ base-checkpoint picker next to PRISM and the stock model.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import threading
 import time
@@ -118,13 +119,27 @@ def _disk(folder: Path) -> set[str]:
     return {p.relative_to(folder).as_posix() for p in folder.rglob("*.safetensors")}
 
 
-def files_for(entry: dict[str, Any], family: str) -> list[dict[str, Any]]:
+def _safe_model_name(name: str, fallback: str = "model.safetensors") -> str:
+    clean = Path(str(name or "").replace("\\", "/")).name.strip(" .")
+    if not clean or clean in (".", ".."):
+        clean = fallback
+    if not clean.lower().endswith((".safetensors", ".gguf", ".ckpt", ".pt", ".pth")):
+        clean = clean + ".safetensors"
+    return clean
+
+
+def _file_status_key(entry: dict[str, Any], f: dict[str, Any]) -> str:
+    return f"url:{f['name']}" if f.get("url") else f"{entry.get('version_id')}:{f.get('id')}"
+
+
+def files_for(entry: dict[str, Any], family: str, *, disk: set[str] | None = None) -> list[dict[str, Any]]:
     """Files to load for a family: ONE main file plus any helpers.
 
     Exactly one main file, so alternate copies of the same LoRA (fp16 / fp32,
     pruned / full) can never be stacked. A mode-specific file beats an
     all-modes one; the primary file beats the rest."""
-    disk = _disk(LORA_DIR)
+    if disk is None:
+        disk = _disk(LORA_DIR)
     usable = [f for f in _entry_files(entry)
               if f.get("name") in disk and f.get("family", "any") in ("any", family)]
     mains = [f for f in usable if f.get("role", "main") == "main"]
@@ -139,6 +154,7 @@ def resolve_selection(selected: list[dict[str, Any]], family: str) -> tuple[list
 
     Returns (files to load [{file, strength, nickname}], warnings)."""
     by_key = {_key(e): e for e in catalog()}
+    disk = _disk(LORA_DIR)
     out, warnings = [], []
     for s in selected:
         strength = float(s.get("strength", 1.0))
@@ -148,7 +164,7 @@ def resolve_selection(selected: list[dict[str, Any]], family: str) -> tuple[list
             if fn:
                 out.append({"file": fn, "strength": strength, "nickname": s.get("nickname") or fn})
             continue
-        files = files_for(entry, family)
+        files = files_for(entry, family, disk=disk)
         if not files:
             warnings.append(f"{entry.get('nickname') or _key(entry)} has no installed file for "
                             f"{'R2V' if family == 'ref2v' else 'T2V/I2V'}")
@@ -171,7 +187,7 @@ def listing() -> dict[str, Any]:
         files = []
         for f in _entry_files(e):
             known.add(f["name"])
-            skey = f"url:{f['name']}" if f.get("url") else f"{e.get('version_id')}:{f.get('id')}"
+            skey = _file_status_key(e, f)
             st = _live(skey, status.get(skey) or status.get(str(e.get("version_id"))) or {})
             installed = f["name"] in disk
             idle = ("queued" if auto_installs(e) else "available") if f.get("install", True) else "skipped"
@@ -181,7 +197,7 @@ def listing() -> dict[str, Any]:
                           "done": st.get("done"), "total": st.get("total")})
         families = sorted({f.get("family", "any") for f in files if f["installed"]})
         active = {fam: [{"name": f["name"], "role": f.get("role", "main"), "scale": float(f.get("scale", 1.0))}
-                        for f in files_for(e, fam)] for fam in ("fl2v", "ref2v")}
+                        for f in files_for(e, fam, disk=disk)] for fam in ("fl2v", "ref2v")}
         items.append({**{k: v for k, v in e.items() if k != "files"}, "key": _key(e), "files": files, "active": active,
                       "auto_install": auto_installs(e),
                       "installed": any(f["installed"] for f in files),
@@ -223,7 +239,7 @@ def upsert(entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def _entry_keys(e: dict[str, Any]) -> set[str]:
-    return {f"url:{f['name']}" if f.get("url") else f"{e.get('version_id')}:{f.get('id')}" for f in _entry_files(e)}
+    return {_file_status_key(e, f) for f in _entry_files(e)}
 
 
 def remove(key: str, delete_files: bool = False) -> None:
@@ -232,13 +248,14 @@ def remove(key: str, delete_files: bool = False) -> None:
         gone = [e for e in items if _key(e) == key]
         _save([e for e in items if _key(e) != key])
     for e in gone:
-        cancel(_entry_keys(e))
+        cancel(_entry_keys(e), purge_part=delete_files)
     if delete_files:
         names = [f["name"] for e in gone for f in _entry_files(e)] or [key]
         for n in names:
             p = (LORA_DIR / n).resolve()
             if LORA_DIR.resolve() in p.parents:
                 p.unlink(missing_ok=True)
+                p.with_suffix(p.suffix + ".part").unlink(missing_ok=True)
 
 
 def install(key: str) -> dict[str, Any]:
@@ -263,12 +280,13 @@ def uninstall(key: str) -> dict[str, Any]:
     entry = next((e for e in catalog() if _key(e) == key), None)
     if entry is None:
         raise civitai.CivitaiError("that LoRA isn't in the catalog")
-    cancel(_entry_keys(entry))
+    cancel(_entry_keys(entry), purge_part=True)
     for f in _entry_files(entry):
         p = (LORA_DIR / f["name"]).resolve()
         if LORA_DIR.resolve() in p.parents:
             p.unlink(missing_ok=True)
-        _set_status(f"{entry.get('version_id')}:{f.get('id')}", state=None, error=None, done=None)
+            p.with_suffix(p.suffix + ".part").unlink(missing_ok=True)
+        _set_status(_file_status_key(entry, f), state=None, error=None, done=None)
     return upsert({"key": key, "version_id": entry.get("version_id"), "auto_install": False})
 
 
@@ -278,7 +296,7 @@ def add_version(version_id: int, file_ids: list[int] | None = None, overrides: d
     if not v["files"]:
         raise civitai.CivitaiError("that version has no .safetensors model file")
     wanted = set(file_ids or [f["id"] for f in v["files"] if f.get("suggested")])
-    files = [{"id": f["id"], "name": f["name"], "family": f["family"], "role": f["role"],
+    files = [{"id": f["id"], "name": _safe_model_name(f["name"]), "family": f["family"], "role": f["role"],
               "primary": f.get("primary", False), "install": f["id"] in wanted} for f in v["files"]]
     existing = next((e for e in catalog() if str(e.get("version_id")) == str(version_id)), {})
     entry = upsert({
@@ -311,11 +329,7 @@ def _merge_files(old: list[dict[str, Any]] | None, new: list[dict[str, Any]],
 
 # --------------------------------------------------------------------------- checkpoints
 
-def checkpoints() -> list[dict[str, Any]]:
-    """Base checkpoints: image manifest entries + ones installed from CivitAI.
-
-    A CivitAI checkpoint that isn't on disk yet carries `download`: its state
-    (queued / downloading / failed / interrupted), bytes done and total, error."""
+def _raw_checkpoints() -> list[dict[str, Any]]:
     m = util.image_yaml("models.yaml")
     models = m.get("models") or {}
     out = []
@@ -325,23 +339,37 @@ def checkpoints() -> list[dict[str, Any]]:
                     "recipe": ck.get("recipe")})
     for ck in (util.read_json(CHECKPOINTS, {}) or {}).get("items") or []:
         out.append({**ck, "builtin": False})
-    for ck in out:
-        ck["available"] = {fam: (paths.MODELS / rel).is_file() for fam, rel in ck["files"].items()}
-        if not ck["builtin"] and not all(ck["available"].values()):
-            ck["download"] = _checkpoint_progress(ck)
     return out
 
 
-def _checkpoint_progress(ck: dict[str, Any]) -> dict[str, Any]:
+def checkpoints() -> list[dict[str, Any]]:
+    """Base checkpoints: image manifest entries + ones installed from CivitAI.
+
+    A CivitAI checkpoint that isn't on disk yet carries `download`: its state
+    (queued / downloading / failed / interrupted), bytes done and total, error."""
+    out = _raw_checkpoints()
+    saved: dict[str, Any] | None = None
+    for ck in out:
+        ck["available"] = {fam: (paths.MODELS / rel).is_file() for fam, rel in ck["files"].items()}
+        if not ck["builtin"] and not all(ck["available"].values()):
+            if saved is None:
+                saved = (util.read_json(STATUS, {}) or {}).get("items") or {}
+            ck["download"] = _checkpoint_progress(ck, saved=saved)
+    return out
+
+
+def _checkpoint_progress(ck: dict[str, Any], *, saved: dict[str, Any] | None = None) -> dict[str, Any]:
     rows = []
-    prefix = f"ck{ck.get('version_id')}:"
-    saved = (util.read_json(STATUS, {}) or {}).get("items") or {}
+    vid = ck.get("version_id")
+    prefix = f"ck{vid}:" if vid is not None else None
+    if saved is None:
+        saved = (util.read_json(STATUS, {}) or {}).get("items") or {}
     names = {rel.split("/")[-1] for rel in (ck.get("files") or {}).values()}
     for f in ck.get("downloads") or [{"id": None, "name": n} for n in sorted(names)]:
         if (UNET_DIR / f["name"]).is_file():
             continue
-        key = f"url:{f['name']}" if f.get("url") else f"{prefix}{f.get('id')}"
-        if f.get("id") is None and not f.get("url"):  # a record from before `downloads`: file id unknown
+        key = f"url:{f['name']}" if f.get("url") else (f"{prefix}{f.get('id')}" if prefix else f"url:{f['name']}")
+        if f.get("id") is None and not f.get("url") and prefix:  # a record from before `downloads`: file id unknown
             key = next((k for k in saved if k.startswith(prefix)), key)
         st = _live(key, saved.get(key) or {})
         part = UNET_DIR / (f["name"] + ".part")
@@ -369,13 +397,13 @@ def _live(key: str, st: dict[str, Any]) -> dict[str, Any]:
 
 def checkpoint_file(ck_id: str, family: str) -> str | None:
     """models-relative path of a checkpoint's diffusion model for a family."""
-    ck = next((c for c in checkpoints() if c["id"] == ck_id), None)
+    ck = next((c for c in _raw_checkpoints() if c["id"] == ck_id), None)
     return (ck or {}).get("files", {}).get(family)
 
 
 def add_checkpoint(version_id: int, file_id: int | None = None, label: str | None = None) -> dict[str, Any]:
     v = civitai.version(version_id)
-    files = [f for f in v["files"] if not file_id or f["id"] == file_id]
+    files = [{**f, "name": _safe_model_name(f["name"])} for f in v["files"] if not file_id or f["id"] == file_id]
     if not files:
         raise civitai.CivitaiError("no matching checkpoint file in that version")
     mapping: dict[str, str] = {}
@@ -506,12 +534,14 @@ def resume_checkpoints() -> None:
 
 def _checkpoint_keys(ck: dict[str, Any]) -> set[str]:
     """Download status keys of a checkpoint's files (including ones queued before `downloads` was saved)."""
-    keys = {f"url:{f['name']}" if f.get("url") else f"ck{ck.get('version_id')}:{f.get('id')}"
-            for f in ck.get("downloads") or []}
-    prefix = f"ck{ck.get('version_id')}:"
-    with _lock:
-        keys |= {_job_key(*it) for items in _queues.values() for it in items if _job_key(*it).startswith(prefix)}
-        keys |= {k for k in _pending if k.startswith(prefix)}
+    vid = ck.get("version_id")
+    keys = {f"url:{f['name']}" if f.get("url") else f"ck{vid}:{f.get('id')}"
+            for f in ck.get("downloads") or [] if f.get("url") or vid is not None}
+    if vid is not None:
+        prefix = f"ck{vid}:"
+        with _lock:
+            keys |= {_job_key(*it) for items in _queues.values() for it in items if _job_key(*it).startswith(prefix)}
+            keys |= {k for k in _pending if k.startswith(prefix)}
     return keys
 
 
@@ -531,7 +561,7 @@ def remove_checkpoint(ck_id: str, delete_files: bool = False) -> None:
         gone = [c for c in items if c.get("id") == ck_id]
         util.write_json(CHECKPOINTS, {"items": [c for c in items if c.get("id") != ck_id]})
     for c in gone:  # a download still running would carry on into a deleted file and hold up the next one
-        cancel(_checkpoint_keys(c))
+        cancel(_checkpoint_keys(c), purge_part=delete_files)
     if delete_files:
         for c in gone:
             for rel in set(c.get("files", {}).values()):
@@ -555,6 +585,7 @@ _queues: dict[str, list[tuple[str, dict[str, Any]]]] = {"small": [], "big": []}
 _workers: dict[str, threading.Thread] = {}
 _pending: set[str] = set()   # status keys queued or downloading, so a second tap doesn't double up
 _cancelled: set[str] = set()  # status keys of running downloads asked to stop (Cancel, or the entry removed)
+_purge_on_cancel: set[str] = set()  # cancelled keys whose .part should be deleted once the handle closes
 log = util.setup_logging("loras")
 
 
@@ -570,7 +601,7 @@ class _Cancelled(Exception):
     """Cancel was tapped, or the entry was removed, while it downloaded."""
 
 
-def cancel(keys: set[str] | list[str]) -> int:
+def cancel(keys: set[str] | list[str], *, purge_part: bool = False) -> int:
     """Stop downloads by status key: queued ones leave their lane at once, a running one stops
     within a chunk (8 MB). Returns how many were stopped."""
     keys = set(keys)
@@ -585,6 +616,8 @@ def cancel(keys: set[str] | list[str]) -> int:
             _queues[lane] = keep
         running = keys & _pending  # still pending after the queues were emptied of them: in progress
         _cancelled.update(running)
+        if purge_part:
+            _purge_on_cancel.update(running)
         n += len(running)
         for k in keys:
             if k not in running:
@@ -645,7 +678,16 @@ def _attempt(url: str, tmp: Path, status_key: str) -> tuple[int, int | None]:
             raise _Fatal(REFUSED.get(src, f"{src} refused the download (HTTP {r.status_code})."))
         if r.status_code == 404:
             raise _Fatal(f"{src} says this file doesn't exist (any more)")
-        if r.status_code == 416 and have:  # asked past the end: the .part is already whole (or bigger)
+        if r.status_code == 416 and have:
+            rng = r.headers.get("Content-Range", "")
+            m = re.search(r"/(\d+)$", rng.strip())
+            if m:
+                total = int(m.group(1))
+                if total == have:
+                    return have, have
+                if total < have:
+                    tmp.unlink(missing_ok=True)
+                    raise _Retry("partial file was larger than the remote file; restarting")
             return have, have
         if r.status_code == 429 or r.status_code >= 500:
             raise _Retry(f"{src} answered HTTP {r.status_code}")
@@ -708,6 +750,7 @@ def _download(url_fn, file: dict[str, Any], dest: Path, status_key: str, retries
                 raise _Retry(f"the connection ended early ({done // (1024 * 1024)} of {total // (1024 * 1024)} MB)")
             if not total and expected and done < expected * 0.98:
                 raise _Retry("the file came back shorter than CivitAI lists it")
+            _check_cancel(status_key)
             os.replace(tmp, dest)
             _set_status(status_key, state="ready", done=done, total=total or done, error=None)
             log.info("downloaded %s (%d MB)", dest.name, done // (1024 * 1024))
@@ -715,6 +758,10 @@ def _download(url_fn, file: dict[str, Any], dest: Path, status_key: str, retries
         except _Cancelled:
             with _lock:
                 _cancelled.discard(status_key)
+                purge = status_key in _purge_on_cancel
+                _purge_on_cancel.discard(status_key)
+            if purge:
+                tmp.unlink(missing_ok=True)
             _set_status(status_key, state=None, error=None, note=None, done=None)
             log.info("download of %s cancelled", dest.name)
             return False
@@ -786,13 +833,23 @@ def _work(lane: str) -> None:
             kind, job = _queues[lane].pop(0)
         key = _job_key(kind, job)
         try:
+            def _checked_dest(raw_dest: Path, root: Path) -> Path:
+                resolved = raw_dest.resolve()
+                if root.resolve() not in resolved.parents:
+                    raise _Fatal(f"unsafe model path: {raw_dest.name}")
+                return resolved
+
             if job.get("file", {}).get("url"):
                 url = job["file"]["url"]
-                _download(lambda: url, job["file"], job.get("dest") or LORA_DIR / job["file"]["name"], key)
+                dest = job.get("dest") or (LORA_DIR / _safe_model_name(job["file"]["name"]))
+                root = UNET_DIR if kind == "checkpoint" else LORA_DIR
+                _download(lambda: url, job["file"], _checked_dest(dest, root), key)
             elif kind == "lora":
-                _fetch(job["version_id"], job["file"], LORA_DIR / job["file"]["name"], key)
+                dest = _checked_dest(LORA_DIR / _safe_model_name(job["file"]["name"]), LORA_DIR)
+                _fetch(job["version_id"], job["file"], dest, key)
             elif kind == "checkpoint":
-                _fetch(job["version_id"], job["file"], job["dest"], key)
+                dest = _checked_dest(job["dest"], UNET_DIR)
+                _fetch(job["version_id"], job["file"], dest, key)
             elif kind == "refresh":
                 _refresh_entry(job)
         except Exception as exc:  # never let one bad entry stop the queue
@@ -803,13 +860,15 @@ def _work(lane: str) -> None:
             with _lock:
                 _pending.discard(key)
                 _cancelled.discard(key)
+                _purge_on_cancel.discard(key)
 
 
-def enqueue_entry(entry: dict[str, Any], force: bool = False) -> None:
+def enqueue_entry(entry: dict[str, Any], force: bool = False, *, disk: set[str] | None = None) -> None:
     """Queue an entry's missing files. A quick-install entry (auto_install false) is
     only fetched when forced, or when some of its files are already on disk (you
     ticked another file of a LoRA you installed)."""
-    disk = _disk(LORA_DIR)
+    if disk is None:
+        disk = _disk(LORA_DIR)
     files = _entry_files(entry)
     if not (force or auto_installs(entry) or any(f["name"] in disk for f in files)):
         return
@@ -817,7 +876,7 @@ def enqueue_entry(entry: dict[str, Any], force: bool = False) -> None:
         if not f.get("install", True) or f["name"] in disk:
             continue
         if f.get("url"):
-            _enqueue(("lora", {"version_id": None, "file": f, "dest": LORA_DIR / f["name"]}))
+            _enqueue(("lora", {"version_id": None, "file": f, "dest": LORA_DIR / _safe_model_name(f["name"])}))
         elif entry.get("version_id"):
             _enqueue(("lora", {"version_id": int(entry["version_id"]), "file": f}))
 
@@ -832,7 +891,7 @@ def _refresh_entry(entry: dict[str, Any]) -> None:
     except Exception as exc:
         _set_status(str(entry["version_id"]), state="failed", error=str(exc)[:300])
         return
-    files = [{"id": f["id"], "name": f["name"], "family": f["family"], "role": f["role"],
+    files = [{"id": f["id"], "name": _safe_model_name(f["name"]), "family": f["family"], "role": f["role"],
               "primary": f.get("primary", False),
               "install": bool(f.get("suggested")) or f["name"] == entry.get("filename")}
              for f in v["files"]]
@@ -848,23 +907,22 @@ def _refresh_entry(entry: dict[str, Any]) -> None:
 
 def sync() -> bool:
     """Queue downloads for every enabled entry; refresh old entries that lack file ids."""
-    import re
-
     have = {str(e.get("version_id")) for e in catalog()}
     extra = [x for x in re.split(r"[,;\s]+", os.environ.get("CIVITAI_LORAS", "") + " "
                                   + os.environ.get("MMH3_LORA_VERSION_IDS", "")) if x.isdigit()]
     for vid in extra:
         if vid not in have:
             upsert({"version_id": int(vid)})
+    disk = _disk(LORA_DIR)
     for e in catalog():
         if e.get("enabled", True) and not e.get("version_id") and any(f.get("url") for f in e.get("files") or []):
-            enqueue_entry(e)  # added by link (Hugging Face / direct URL)
+            enqueue_entry(e, disk=disk)  # added by link (Hugging Face / direct URL)
             continue
         if not e.get("enabled", True) or not e.get("version_id"):
             continue
         if not e.get("files") or any(f.get("id") is None for f in e.get("files") or []):
             _enqueue(("refresh", e))
         else:
-            enqueue_entry(e)
+            enqueue_entry(e, disk=disk)
     resume_checkpoints()
     return True

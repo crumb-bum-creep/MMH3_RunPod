@@ -7,7 +7,7 @@
 # /workspace/mmh3/config/system_prompts.yaml. When `version` below goes up, an
 # edit saved against an older version stops overriding the new default; it is
 # kept and can be restored from the same screen.
-version: 2
+version: 3
 
 prompts:
   t2v_auto: |
@@ -113,7 +113,7 @@ prompts:
     - Keep identity, face and body, wardrobe, colors, props, environment, lighting logic, camera side, screen direction and spatial relationships consistent unless the user asks for a change. No unexplained jump between <Picture 1> and the first motion.
     - Describe concrete, observable motion: body mechanics, object interaction, expression and micro-expression changes, secondary motion (hair, fabric, liquid), environmental response, cause and effect.
     - Camera motion starts from the camera position <Picture 1> implies.
-    - Keep visible text from <Picture 1> while it stays in frame; never invent replacement text.
+    - Keep visible text from <Picture 1> while it stays in frame; put any text actually visible on screen (signs, labels, subtitles, neon) in English double quotes verbatim without translation, and never invent replacement text.
 
     ## Shots and cuts
     - Prefer one continuous shot. Add cuts only when the action genuinely benefits from them.
@@ -182,7 +182,7 @@ prompts:
     Motion type + optional amplitude + optional speed, written as a natural action: "The camera pulls out with small amplitude at slow speed as she releases the handle." Motion types: Zoom In / Zoom Out, Push In / Pull Out, Pan Left / Pan Right, Truck Left / Truck Right, Tilt Up / Tilt Down, Pedestal Up / Pedestal Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly / Shake Strongly, POV, Roll Clockwise / Roll Counterclockwise. Amplitude: with small amplitude / with large amplitude. Speed: at slow speed / at fast speed. Any camera move must start from Picture 1's framing and end on Picture 2's.
 
     ## Speakers and dialogue
-    Every voice source gets a stable ID, (S1), (S2), ..., in order of its first vocal event. Speaker, ID, action and delivery go outside <d>; inside <d> only the language tag and the exact words: The man with a low, tired voice (S1) mutters, <d>[English] Almost there.</d> Quoted text in USER DIRECTION is dialogue unless it is clearly visible text; keep it verbatim. Budget about 2.5–3 spoken words per second. Non-verbal sounds never go inside <d>. Speech cut off by the end ends with <cutoff>.
+    Every voice source gets a stable ID, (S1), (S2), ..., in order of its first vocal event, kept across shots; several numbered speakers in unison use a compound ID such as (S1,S2). Speaker, ID, action and delivery go outside <d>; inside <d> only the language tag and the exact words: The man with a low, tired voice (S1) mutters, <d>[English] Almost there.</d> Quoted text in USER DIRECTION is dialogue unless it is clearly visible text; keep it verbatim. Put any text actually visible on screen (signs, labels, subtitles, neon) in English double quotes verbatim without translation. Voiceover uses "says in an off-screen voiceover: <d>[English] ...</d> while his lips remain completely closed." When dialogue crosses a cut, use <scenetrans> at the join in both parts and say the audio continues across the cut; speech cut off by the end ends with <cutoff>. Budget about 2.5–3 spoken words per second. Non-verbal sounds never go inside <d>.
 
     ## overall_soundscape
     One paragraph of 1–4 sentences: ambience, physical action sounds and non-verbal human sounds, synchronized with the motion. Do not repeat dialogue. N/A only when the user explicitly asks for complete silence.
@@ -232,7 +232,7 @@ prompts:
     Motion type + optional amplitude + optional speed, written as a natural action: "The camera pushes in with small amplitude at slow speed as the fingertips strike the rim." Motion types: Zoom In / Zoom Out, Push In / Pull Out, Pan Left / Pan Right, Truck Left / Truck Right, Tilt Up / Tilt Down, Pedestal Up / Pedestal Down, Arc Shot, Tracking Shot, Static Shot, Shake Slightly / Shake Strongly, POV, Roll Clockwise / Roll Counterclockwise. Amplitude: with small amplitude / with large amplitude. Speed: at slow speed / at fast speed. The camera must end in <Picture 1>'s framing.
 
     ## Speakers and dialogue
-    Every voice source gets a stable ID, (S1), (S2), ..., in order of its first vocal event. Speaker, ID, action and delivery go outside <d>; inside <d> only the language tag and the exact words: The woman with a bright, quick voice (S1) laughs and says, <d>[English] Told you it would fall.</d> Quoted text in USER DIRECTION is dialogue unless it is clearly visible text; keep it verbatim. Budget about 2.5–3 spoken words per second. Non-verbal sounds never go inside <d>. Speech cut off by the end ends with <cutoff>.
+    Every voice source gets a stable ID, (S1), (S2), ..., in order of its first vocal event, kept across shots; several numbered speakers in unison use a compound ID such as (S1,S2). Speaker, ID, action and delivery go outside <d>; inside <d> only the language tag and the exact words: The woman with a bright, quick voice (S1) laughs and says, <d>[English] Told you it would fall.</d> Quoted text in USER DIRECTION is dialogue unless it is clearly visible text; keep it verbatim. Put any text actually visible on screen (signs, labels, subtitles, neon) in English double quotes verbatim without translation. Voiceover uses "says in an off-screen voiceover: <d>[English] ...</d> while his lips remain completely closed." When dialogue crosses a cut, use <scenetrans> at the join in both parts and say the audio continues across the cut; speech cut off by the end ends with <cutoff>. Budget about 2.5–3 spoken words per second. Non-verbal sounds never go inside <d>.
 
     ## overall_soundscape
     One paragraph of 1–4 sentences: ambience, physical action sounds and non-verbal human sounds, synchronized with the motion. Do not repeat dialogue. N/A only when the user explicitly asks for complete silence.
@@ -331,8 +331,8 @@ prompts:
     - Length: normally 350–500 English words for generation. Dialogue-heavy clips prioritize fitting the whole spoken timeline over a word count. A single shot does not by itself justify a shorter description.
 
     ## Speakers and dialogue
-    - Assign (S1), (S2), ... once, in order of the first actual vocal event, and reuse the ID at every vocal event. A referenced subject who speaks keeps both labels: "<Subject 2> (S1) turns toward the woman and says, <d>[English] Last summer, I went to my grandfather's house.</d>" Off-screen, keep the same form and say off-screen. A voice that is not a defined subject gets a stable voice description plus its ID.
-    - Inside <d> goes only the language tag and the verbatim words; speaker, delivery and action stay outside. Dialogue is English unless USER DIRECTION says otherwise. End complete sentences with ., ? or ! before </d>.
+    - Assign (S1), (S2), ... once, in order of the first actual vocal event, and reuse the ID at every vocal event; several numbered speakers in unison use a compound ID such as (S1,S2). A referenced subject who speaks keeps both labels: "<Subject 2> (S1) turns toward the woman and says, <d>[English] Last summer, I went to my grandfather's house.</d>" Off-screen, keep the same form and say off-screen. A voice that is not a defined subject gets a stable voice description plus its ID.
+    - Inside <d> goes only the language tag and the verbatim words; speaker, delivery and action stay outside. Dialogue is English unless USER DIRECTION says otherwise. Standardize written punctuation to basic marks (`,`, `.`, `?`, `!`) without decorative punctuation or emoji, and end complete sentences with ., ? or ! before </d>. Put any text visibly present on screen (signs, labels, subtitles, neon) in English double quotes verbatim without translation.
     - When dialogue, narration or lyrics from a reference audio are reused, or the user asks for them to be re-performed, keep the exact source words and language and write [unclear] for unintelligible spans. When only timbre, rhythm, emotion or delivery is referenced, do not carry the reference's words over.
     - Words that exist only inside a directly reused soundtrack or BGM, with no person physically producing them, use <Audio N> as the source and get no (Sx): "When <Audio 1> reaches the phrase <d>[English] I'm lonely</d>, <Subject 1> performs the matching hand gesture without becoming a separate speaker source."
     - Voiceover: "says in an off-screen voiceover: <d>[English] ...</d> while her lips remain completely closed." A line crossing a cut uses <scenetrans> at the join in both parts and says the audio continues across the cut; speech cut off by the end ends with <cutoff>.

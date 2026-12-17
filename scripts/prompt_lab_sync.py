@@ -30,10 +30,14 @@ def build_block(repo: Path = ROOT) -> str:
     turbo = {mid: {"label": m.get("label") or mid, "file": m["file"], "used_by": m.get("used_by") or []}
              for mid, m in models.items() if m.get("role") == "turbo"}
     prompts_b64 = base64.b64encode(json.dumps(sp["prompts"], ensure_ascii=False).encode("utf-8")).decode("ascii")
+    recipes_json = json.dumps(recipes, indent=1)
+    turbo_json = json.dumps(turbo, indent=1)
+    if "'''" in recipes_json or "'''" in turbo_json:
+        raise ValueError("embedded JSON contains triple single quotes (''')")
     return ("# >>> embedded (planner_sync.py) >>>\n"
             f"SYSTEM_PROMPTS_VERSION = {int(sp.get('version') or 1)}\n"
-            f"RECIPES = json.loads(r'''{json.dumps(recipes, indent=1)}''')\n"
-            f"TURBO = json.loads(r'''{json.dumps(turbo, indent=1)}''')\n"
+            f"RECIPES = json.loads(r'''{recipes_json}''')\n"
+            f"TURBO = json.loads(r'''{turbo_json}''')\n"
             f'PROMPTS = json.loads(base64.b64decode("{prompts_b64}").decode("utf-8"))\n'
             "# <<< embedded <<<")
 
