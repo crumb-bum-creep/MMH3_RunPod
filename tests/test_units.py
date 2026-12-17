@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
-from studio import civitai, library, loras, paths, recipes, util
+from studio import civitai, library, loras, media, paths, recipes, util
 
 
 def test_every_recipe_resolves_and_names_real_models():
@@ -940,7 +941,7 @@ def test_batches_import_zip_rejects_bad_assets_and_enforces_size_cap(workspace, 
     bad_zip = workspace / "bad_assets.zip"
     with zipfile.ZipFile(bad_zip, "w") as z:
         z.writestr("batch.json", json.dumps({
-            "format": batches.FORMAT, "version": batches.FORMAT_VERSION,
+            "format": batches.FORMAT, "version": batches.VERSION,
             "id": "b_badassets1", "name": "Bad", "assets": {"a_0123456789ab": "not-a-dict"}, "items": []
         }))
     with pytest.raises(batches.BatchError):
@@ -948,15 +949,15 @@ def test_batches_import_zip_rejects_bad_assets_and_enforces_size_cap(workspace, 
 
     cap_zip = workspace / "over_cap.zip"
     with zipfile.ZipFile(cap_zip, "w", compression=zipfile.ZIP_DEFLATED) as z:
-        z.writestr("assets/a_0123456789ab.bin", b"A" * 4096)
+        z.writestr("assets/a_0123456789ab.png", b"A" * 4096)
         z.writestr("batch.json", json.dumps({
-            "format": batches.FORMAT, "version": batches.FORMAT_VERSION,
+            "format": batches.FORMAT, "version": batches.VERSION,
             "id": "b_overcap001", "name": "Cap",
-            "assets": {"a_0123456789ab": {"file": "assets/a_0123456789ab.bin", "name": "a.bin", "kind": "image"}},
+            "assets": {"a_0123456789ab": {"file": "assets/a_0123456789ab.png", "name": "a.png", "kind": "image"}},
             "items": []
         }))
     monkeypatch.setattr(batches, "MAX_TOTAL", 1024)
-    with pytest.raises(batches.BatchError, match="unpacks to more than"):
+    with pytest.raises(batches.BatchError, match="limit"):
         batches.import_zip(cap_zip)
 
 
