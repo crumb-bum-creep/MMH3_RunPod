@@ -2,7 +2,7 @@ name: Studio image
 
 on:
   push:
-    branches: [main, studio]
+    branches: [main, studio, antigrav]
     paths: [Dockerfile, studio/**, config/**, scripts/**, tests/**, .github/workflows/studio.yml]
   pull_request:
   workflow_dispatch:
@@ -92,9 +92,15 @@ jobs:
       - name: Build and push
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/mmh3-runpod"
-          TAG_BRANCH="studio"; [ "$GITHUB_REF_NAME" = "main" ] && TAG_BRANCH="latest"
-          docker build --progress=plain -t "$IMAGE:$TAG_BRANCH" -t "$IMAGE:studio-${GITHUB_SHA::12}" .
+          if [ "$GITHUB_REF_NAME" = "main" ]; then
+            TAG_BRANCH="latest"
+            TAG_PREFIX="studio"
+          else
+            TAG_BRANCH="${GITHUB_REF_NAME//\//-}"
+            TAG_PREFIX="$TAG_BRANCH"
+          fi
+          docker build --progress=plain -t "$IMAGE:$TAG_BRANCH" -t "$IMAGE:${TAG_PREFIX}-${GITHUB_SHA::12}" .
           docker push "$IMAGE:$TAG_BRANCH"
-          docker push "$IMAGE:studio-${GITHUB_SHA::12}"
+          docker push "$IMAGE:${TAG_PREFIX}-${GITHUB_SHA::12}"
           echo "### Pushed" >> "$GITHUB_STEP_SUMMARY"
-          echo "\`$IMAGE:$TAG_BRANCH\` and \`$IMAGE:studio-${GITHUB_SHA::12}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$IMAGE:$TAG_BRANCH\` and \`$IMAGE:${TAG_PREFIX}-${GITHUB_SHA::12}\`" >> "$GITHUB_STEP_SUMMARY"
